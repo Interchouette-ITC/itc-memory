@@ -125,6 +125,9 @@
 113. https://github.com/IgnitionAI/sdk
 114. https://github.com/lancedb
 
+115. https://github.com/turnstonelabs/turnstone
+116. https://github.com/tinrab/singe
+
 ## Hugging Face
 
 - https://huggingface.co/169Pi/Alpie_seed
@@ -154,6 +157,3 @@
 - Preserve the original URL spelling, fragments, trailing slashes, ordering, and user annotations.
 - Keep Hugging Face and other resource links in this same document.
 - Add classifications, evaluations, and research findings in separate documents rather than silently changing this intake inventory.
-
-115. https://github.com/turnstonelabs/turnstone
-116. https://github.com/tinrab/singe
