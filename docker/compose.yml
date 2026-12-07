@@ -4,7 +4,7 @@ services:
     container_name: itc-memory-postgres
     restart: unless-stopped
     ports:
-      - '127.0.0.1:${ITC_MEMORY_POSTGRES_PORT:-5432}:5432'
+      - '127.0.0.1:${ITC_MEMORY_POSTGRES_PORT:-6432}:5432'
     environment:
       POSTGRES_DB: ${ITC_MEMORY_POSTGRES_DB}
       POSTGRES_USER: ${ITC_MEMORY_POSTGRES_USER}

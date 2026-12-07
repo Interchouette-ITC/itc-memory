@@ -10,7 +10,7 @@ make db-status
 make db-shell
 ```
 
-The service is PostgreSQL 18 on `127.0.0.1:${ITC_MEMORY_POSTGRES_PORT}` and persists data in `postgres/data/`. No data directory is committed to Git.
+The service is PostgreSQL 18 on `127.0.0.1:${ITC_MEMORY_POSTGRES_PORT}` (default `6432`) and persists data in `postgres/data/`. No data directory is committed to Git. PostgreSQL still listens on port `5432` inside the container.
 
 Use `make db-down` to stop the container. It preserves the host data directory. `make db-up` starts the same service again. `make db-logs` follows logs.
 
@@ -19,7 +19,7 @@ Use `make db-down` to stop the container. It preserves the host data directory. 
 The Phase 2 Rust application will read a `DATABASE_URL` or equivalent configuration, never hard-coded credentials. A local URL follows this shape:
 
 ```text
-postgres://itc_memory:<password>@127.0.0.1:5432/itc_memory
+postgres://itc_memory:<password>@127.0.0.1:6432/itc_memory
 ```
 
 Apply the versioned schema with `make db-migrate`; use `make db-schema` to confirm the latest applied migration. The Rust application reads the `ITC_MEMORY_POSTGRES_*` values directly from `.env`, avoiding a duplicated password in a `DATABASE_URL`.

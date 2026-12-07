@@ -27,7 +27,7 @@ impl DatabaseConfig {
     /// Returns an error when a required setting is missing or the port is invalid.
     pub fn from_environment() -> Result<Self, DatabaseConfigError> {
         let port = env::var("ITC_MEMORY_POSTGRES_PORT")
-            .unwrap_or_else(|_| "5432".to_owned())
+            .unwrap_or_else(|_| "6432".to_owned())
             .parse()
             .map_err(DatabaseConfigError::InvalidPort)?;
         Ok(Self {
