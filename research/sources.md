@@ -4,7 +4,7 @@
 >
 > **Deduplication rule:** Keep the first occurrence of each GitHub repository URL and preserve its original annotation, URL fragment, and trailing slash. Remove repeated repository entries.
 >
-> Source count: 114 unique GitHub entries, 3 Hugging Face entries, and 2 other links.
+> Source count: 116 unique GitHub entries, 3 Hugging Face entries, and 2 other links.
 
 ## GitHub
 
@@ -124,6 +124,9 @@
 112. https://github.com/IgnitionAI/ignition
 113. https://github.com/IgnitionAI/sdk
 114. https://github.com/lancedb
+
+115. https://github.com/turnstonelabs/turnstone
+116. https://github.com/tinrab/singe
 
 ## Hugging Face
 
