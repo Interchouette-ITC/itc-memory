@@ -57,6 +57,8 @@ itc-memory context build https-github-com-interchouette-itc-itc-memory --task "I
 
 `--root` is a one-off override and must also name exact checkout folders. `index rescan` forces derived content and symbol rebuilding; ordinary refreshes remain incremental. Search, repository status, plans, decisions, checkpoints, and context packs also support structured JSON output.
 
+After moving a checkout and/or changing its origin, run `itc-memory project move <old-project-slug> --from <old-absolute-path> --to <new-absolute-path>` before indexing the new identity. The command preserves project and document history and rejects already-indexed destinations instead of merging them. Update the configured index roots and the origin of any other checkouts, then refresh the index.
+
 ## Independent workflow continuity
 
 Plan, Agent, and Ask are independent ways to use project memory, not steps in a required sequence. Task creation, decision recording, checkpoints, and session tracking can each be used on their own. `workflow state` combines the available structured data for an agent handoff; it does not ingest conversation transcripts.

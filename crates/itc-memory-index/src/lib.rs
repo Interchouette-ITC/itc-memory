@@ -1,6 +1,9 @@
 //! Deterministic local Git repository discovery and document indexing.
 
+mod project_move;
 pub mod rust_review;
+
+pub use project_move::move_project;
 
 macro_rules! query_sql {
     ($path:literal) => {
@@ -2129,6 +2132,103 @@ mod tests {
             .await?;
         if partial.repositories != 2 || recorded_failures != 1 {
             return Err("a file extraction failure must persist without aborting the scan".into());
+        }
+        fs::remove_file(first.join("src/broken.rs"))?;
+        run_git(
+            &first,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/test/replacement.git",
+            ],
+        )?;
+        rescan(&pool, std::slice::from_ref(&first)).await?;
+        let reused: Vec<(String, bool, i64)> =
+            sqlx::query_as(query_sql!("tests/reused_location_01.sql"))
+                .bind(first.to_string_lossy().as_ref())
+                .fetch_all(&pool)
+                .await?;
+        if reused.len() != 2
+            || reused[0].0 != "https-github-com-test-replacement"
+            || !reused[0].1
+            || reused[0].2 == 0
+            || reused[1] != ("https-github-com-test-sample".to_owned(), false, 0)
+        {
+            return Err("a reused checkout path must retain the old repository's history".into());
+        }
+        let original_slug = "https-github-com-test-replacement";
+        let identity: (Uuid, Uuid) = sqlx::query_as(query_sql!("tests/project_move_01.sql"))
+            .bind(original_slug)
+            .bind(first.to_string_lossy().as_ref())
+            .fetch_one(&pool)
+            .await?;
+        let decision = Uuid::new_v4();
+        sqlx::query(query_sql!("tests/project_move_02.sql"))
+            .bind(decision)
+            .bind(identity.0)
+            .execute(&pool)
+            .await?;
+        if super::move_project(&pool, original_slug, &first, &second)
+            .await
+            .is_ok()
+        {
+            return Err("an already indexed destination must not be merged".into());
+        }
+        let moved = root.join("renamed");
+        fs::rename(&first, &moved)?;
+        run_git(
+            &moved,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/test/renamed.git",
+            ],
+        )?;
+        let new_slug = super::move_project(&pool, original_slug, &first, &moved).await?;
+        if new_slug != "https-github-com-test-renamed" {
+            return Err("the new project slug must follow the renamed remote".into());
+        }
+        rescan(&pool, std::slice::from_ref(&moved)).await?;
+        let moved_identity: (Uuid, Uuid) = sqlx::query_as(query_sql!("tests/project_move_01.sql"))
+            .bind(&new_slug)
+            .bind(moved.to_string_lossy().as_ref())
+            .fetch_one(&pool)
+            .await?;
+        let decision_count: i64 = sqlx::query_scalar(query_sql!("tests/project_move_03.sql"))
+            .bind(decision)
+            .bind(moved_identity.0)
+            .fetch_one(&pool)
+            .await?;
+        if moved_identity != identity || decision_count != 1 {
+            return Err("project moves must preserve documents and decisions".into());
+        }
+        let moved_again = root.join("renamed-again");
+        fs::rename(&moved, &moved_again)?;
+        let folder_slug = super::move_project(&pool, &new_slug, &moved, &moved_again).await?;
+        if folder_slug != new_slug {
+            return Err("a folder-only move must preserve the project slug".into());
+        }
+        run_git(
+            &moved_again,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/test/remote-only.git",
+            ],
+        )?;
+        let remote_slug =
+            super::move_project(&pool, &folder_slug, &moved_again, &moved_again).await?;
+        rescan(&pool, std::slice::from_ref(&moved_again)).await?;
+        let final_identity: (Uuid, Uuid) = sqlx::query_as(query_sql!("tests/project_move_01.sql"))
+            .bind(&remote_slug)
+            .bind(moved_again.to_string_lossy().as_ref())
+            .fetch_one(&pool)
+            .await?;
+        if remote_slug != "https-github-com-test-remote-only" || final_identity != identity {
+            return Err("remote-only renames must preserve project and document identities".into());
         }
         drop(pool);
         Ok(())

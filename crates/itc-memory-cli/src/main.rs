@@ -255,6 +255,17 @@ enum ProjectCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Move an indexed project to a renamed checkout and/or Git remote.
+    Move {
+        /// Existing project slug from `project list`.
+        project: String,
+        /// Previously indexed absolute checkout path.
+        #[arg(long)]
+        from: PathBuf,
+        /// Current absolute checkout path; its origin supplies the new Git remote.
+        #[arg(long)]
+        to: PathBuf,
+    },
     /// Retrieve a combined project overview, plan, decisions, and checkpoints.
     Context {
         /// Project slug from `project list`.
@@ -679,6 +690,17 @@ async fn main() -> anyhow::Result<()> {
                     );
                 }
             }
+        }
+        Command::Project {
+            command: ProjectCommand::Move { project, from, to },
+        } => {
+            let slug = itc_memory_index::move_project(&pool, &project, &from, &to)
+                .await
+                .context("move indexed project")?;
+            println!("Moved project {project} to {slug} at {}.", to.display());
+            println!(
+                "Update the configured index roots and any other checkout origins, then refresh."
+            );
         }
         Command::Project {
             command:
