@@ -193,8 +193,9 @@ async fn build_context_pack(
     let exact = search_context_text(pool, project, task, roots).await?;
     let mut channels = vec![(exact, "exact-text", 1.5)];
 
-    if let Some(expanded_query) = fallback_context_query(task) {
-        let expanded = search_context_text(pool, project, &expanded_query, roots).await?;
+    let expanded_query = fallback_context_query(task);
+    if let Some(expanded_query) = expanded_query.as_deref() {
+        let expanded = search_context_text(pool, project, expanded_query, roots).await?;
         channels.push((expanded, "expanded-text", 1.0));
 
         let terms = expanded_query
@@ -247,6 +248,17 @@ async fn build_context_pack(
             .await?;
             channels.push((documents, "dependency", 1.5));
         }
+    }
+
+    let workflow_query = expanded_query.as_deref().unwrap_or(task);
+    let active_decisions = search_context_decisions(pool, project, workflow_query, roots).await?;
+    if !active_decisions.is_empty() {
+        channels.push((active_decisions, "decision", 1.2));
+    }
+    let recent_checkpoints =
+        search_context_checkpoints(pool, project, workflow_query, roots).await?;
+    if !recent_checkpoints.is_empty() {
+        channels.push((recent_checkpoints, "checkpoint", 1.0));
     }
 
     let candidates = fuse_context_candidates(channels, 40);
@@ -318,6 +330,36 @@ async fn search_documents_by_paths(
         .bind(query)
         .bind(roots.map(<[String]>::to_vec))
         .bind(source_kind)
+        .fetch_all(pool)
+        .await
+}
+
+async fn search_context_decisions(
+    pool: &PgPool,
+    project: &str,
+    query: &str,
+    roots: Option<&[String]>,
+) -> Result<Vec<SearchResult>, sqlx::Error> {
+    sqlx::query_as(query_sql!("scope/search_context_decisions_01.sql"))
+        .bind(query)
+        .bind(project)
+        .bind(20_i64)
+        .bind(roots.map(<[String]>::to_vec))
+        .fetch_all(pool)
+        .await
+}
+
+async fn search_context_checkpoints(
+    pool: &PgPool,
+    project: &str,
+    query: &str,
+    roots: Option<&[String]>,
+) -> Result<Vec<SearchResult>, sqlx::Error> {
+    sqlx::query_as(query_sql!("scope/search_context_checkpoints_01.sql"))
+        .bind(query)
+        .bind(project)
+        .bind(20_i64)
+        .bind(roots.map(<[String]>::to_vec))
         .fetch_all(pool)
         .await
 }
