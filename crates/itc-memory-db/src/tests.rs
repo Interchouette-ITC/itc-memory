@@ -928,3 +928,307 @@ fn fallback_context_query_strips_french_and_english_stop_words() {
         None
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn context_pack_includes_active_decisions_and_recent_checkpoints() {
+    let config =
+        DatabaseConfig::from_environment().expect("database configuration for integration test");
+    let admin_pool = connect(&config).await.expect("connect to PostgreSQL");
+    let schema = format!("itc_memory_test_{}", Uuid::new_v4().simple());
+    admin_pool
+        .execute(format!(query_sql!("tests/create_test_schema.sql"), schema = schema).as_str())
+        .await
+        .expect("create isolated schema");
+
+    let result = verify_context_decisions_and_checkpoints(&config, &schema).await;
+    admin_pool
+        .execute(format!(query_sql!("tests/drop_test_schema.sql"), schema = schema).as_str())
+        .await
+        .expect("drop isolated schema");
+    result.expect("verify decisions and checkpoints in context_pack");
+}
+
+#[allow(clippy::too_many_lines)]
+async fn verify_context_decisions_and_checkpoints(
+    config: &DatabaseConfig,
+    schema: &str,
+) -> Result<(), sqlx::Error> {
+    let options = connect_options(config).options([("search_path", schema)]);
+    let pool: PgPool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    MIGRATOR.run(&pool).await.expect("apply migrations");
+
+    let project_id = Uuid::new_v4();
+    let repo_id = Uuid::new_v4();
+    let allowed_loc_id = Uuid::new_v4();
+    let outside_loc_id = Uuid::new_v4();
+    sqlx::query(query_sql!("tests/verify_schema_02.sql"))
+        .bind(project_id)
+        .bind("ctx-meta")
+        .bind("Context Metadata")
+        .execute(&pool)
+        .await?;
+    sqlx::query(query_sql!("tests/verify_retrieval_01.sql"))
+        .bind(repo_id)
+        .bind(project_id)
+        .bind("github.com/interchouette-itc/ctx-meta")
+        .bind("ctx-meta")
+        .execute(&pool)
+        .await?;
+    sqlx::query(query_sql!("tests/verify_retrieval_02.sql"))
+        .bind(allowed_loc_id)
+        .bind(repo_id)
+        .bind("test-host")
+        .bind("/test/allowed")
+        .bind("/test/allowed/.git")
+        .bind("main")
+        .bind("deadbeef")
+        .execute(&pool)
+        .await?;
+    sqlx::query(query_sql!("tests/verify_retrieval_02.sql"))
+        .bind(outside_loc_id)
+        .bind(repo_id)
+        .bind("test-host")
+        .bind("/test/outside")
+        .bind("/test/outside/.git")
+        .bind("main")
+        .bind("cafebabe")
+        .execute(&pool)
+        .await?;
+
+    let _ = insert_indexed_fixture_document(
+        &pool,
+        project_id,
+        allowed_loc_id,
+        "docs/arch.md",
+        "Baseline architecture note.",
+    )
+    .await?;
+    let stale_doc_id = insert_indexed_fixture_document(
+        &pool,
+        project_id,
+        allowed_loc_id,
+        "docs/stale.md",
+        "Initial revision.",
+    )
+    .await?;
+    insert_indexed_fixture_document(
+        &pool,
+        project_id,
+        outside_loc_id,
+        "docs/outside.md",
+        "Outside root note.",
+    )
+    .await?;
+
+    let allowed_roots = vec!["/test/allowed".to_owned()];
+    let outside_roots = vec!["/test/outside".to_owned()];
+
+    let old_decision_id = record_decision_under_roots(
+        &pool,
+        "ctx-meta",
+        "Use zephyr cache (replaced)",
+        "Earlier zephyr decision that will be superseded.",
+        Some("docs/arch.md"),
+        None,
+        &allowed_roots,
+    )
+    .await
+    .expect("record superseded decision");
+    let active_decision_id = record_decision_under_roots(
+        &pool,
+        "ctx-meta",
+        "Adopt zephyr retrieval channel",
+        "Keep zephyr decisions visible in context packs.",
+        Some("docs/arch.md"),
+        Some(Uuid::parse_str(&old_decision_id).expect("decision uuid")),
+        &allowed_roots,
+    )
+    .await
+    .expect("record active decision");
+    let project_decision_id = record_decision(
+        &pool,
+        "ctx-meta",
+        "Global zephyr policy",
+        "Project-level zephyr guidance without a source document.",
+        None,
+        None,
+    )
+    .await
+    .expect("record project-level decision");
+    let stale_decision_id = record_decision_under_roots(
+        &pool,
+        "ctx-meta",
+        "Stale zephyr decision",
+        "Backed by a document revision that will become stale.",
+        Some("docs/stale.md"),
+        None,
+        &allowed_roots,
+    )
+    .await
+    .expect("record stale decision");
+    // Advance stale_doc to a new current revision so stale_decision is outdated.
+    sqlx::query("UPDATE document_revisions SET is_current = false WHERE source_document_id = $1")
+        .bind(stale_doc_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO document_revisions (id, source_document_id, content_hash, byte_size, is_current) VALUES ($1, $2, $3, $4, true)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(stale_doc_id)
+    .bind(Uuid::new_v4().to_string())
+    .bind(20_i64)
+    .execute(&pool)
+    .await?;
+    let outside_decision_id = record_decision_under_roots(
+        &pool,
+        "ctx-meta",
+        "Outside zephyr decision",
+        "Must stay hidden when scoped to allowed roots.",
+        Some("docs/outside.md"),
+        None,
+        &outside_roots,
+    )
+    .await
+    .expect("record outside decision");
+    let recent_cp_id = record_checkpoint_under_roots(
+        &pool,
+        CheckpointInput {
+            project: "ctx-meta",
+            title: "Zephyr milestone reached",
+            summary: "Finished wiring zephyr retrieval.",
+            next_steps: "Run eval harness",
+            blockers: "",
+            task_id: None,
+            session_id: None,
+        },
+        &allowed_roots,
+    )
+    .await
+    .expect("record recent checkpoint");
+    let old_cp_id = record_checkpoint_under_roots(
+        &pool,
+        CheckpointInput {
+            project: "ctx-meta",
+            title: "Ancient zephyr checkpoint",
+            summary: "Old zephyr note outside freshness window.",
+            next_steps: "",
+            blockers: "",
+            task_id: None,
+            session_id: None,
+        },
+        &allowed_roots,
+    )
+    .await
+    .expect("record old checkpoint");
+    sqlx::query("UPDATE checkpoints SET created_at = now() - interval '45 days' WHERE id = $1")
+        .bind(Uuid::parse_str(&old_cp_id).expect("checkpoint uuid"))
+        .execute(&pool)
+        .await?;
+    let outside_cp_id = record_checkpoint_under_roots(
+        &pool,
+        CheckpointInput {
+            project: "ctx-meta",
+            title: "Outside zephyr checkpoint",
+            summary: "Checkpoint belonging only to outside root.",
+            next_steps: "",
+            blockers: "",
+            task_id: None,
+            session_id: None,
+        },
+        &outside_roots,
+    )
+    .await
+    .expect("record outside checkpoint");
+
+    let unrestricted = context_pack(&pool, "ctx-meta", "zephyr retrieval", 8_000).await?;
+    let active_dec = unrestricted
+        .sources
+        .iter()
+        .find(|s| s.path == format!("decision/{active_decision_id}"))
+        .expect("active decision in context pack");
+    assert_eq!(active_dec.document_kind, "decision");
+    assert!(active_dec.reason.contains("source=docs/arch.md"));
+    assert!(active_dec.reason.contains("channel=decision"));
+    assert!(
+        unrestricted
+            .sources
+            .iter()
+            .any(|s| s.path == format!("decision/{project_decision_id}"))
+    );
+    assert!(
+        unrestricted
+            .sources
+            .iter()
+            .all(|s| s.path != format!("decision/{old_decision_id}"))
+    );
+    assert!(
+        unrestricted
+            .sources
+            .iter()
+            .all(|s| s.path != format!("decision/{stale_decision_id}"))
+    );
+    let recent_cp = unrestricted
+        .sources
+        .iter()
+        .find(|s| s.path == format!("checkpoint/{recent_cp_id}"))
+        .expect("recent checkpoint in context pack");
+    assert_eq!(recent_cp.document_kind, "checkpoint");
+    assert!(recent_cp.excerpt.contains("Next steps: Run eval harness"));
+    assert!(recent_cp.reason.contains("created_at="));
+    assert!(recent_cp.reason.contains("channel=checkpoint"));
+    assert!(
+        unrestricted
+            .sources
+            .iter()
+            .all(|s| s.path != format!("checkpoint/{old_cp_id}"))
+    );
+
+    let scoped =
+        context_pack_under_roots(&pool, "ctx-meta", "zephyr", 8_000, &allowed_roots).await?;
+    assert!(
+        scoped
+            .sources
+            .iter()
+            .any(|s| s.path == format!("decision/{active_decision_id}"))
+    );
+    assert!(
+        scoped
+            .sources
+            .iter()
+            .any(|s| s.path == format!("checkpoint/{recent_cp_id}"))
+    );
+    assert!(
+        scoped
+            .sources
+            .iter()
+            .all(|s| s.path != format!("decision/{outside_decision_id}"))
+    );
+    assert!(
+        scoped
+            .sources
+            .iter()
+            .all(|s| s.path != format!("decision/{project_decision_id}"))
+    );
+    assert!(
+        scoped
+            .sources
+            .iter()
+            .all(|s| s.path != format!("checkpoint/{outside_cp_id}"))
+    );
+    assert!(
+        scoped
+            .sources
+            .iter()
+            .all(|s| s.root_path.as_deref() == Some("/test/allowed"))
+    );
+
+    let bounded = context_pack(&pool, "ctx-meta", "zephyr", 64).await?;
+    assert!(bounded.metrics.context_bytes <= 64);
+
+    Ok(())
+}
