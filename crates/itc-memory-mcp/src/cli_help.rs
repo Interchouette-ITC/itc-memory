@@ -90,9 +90,10 @@ async fn cli_help(
          Request a command path for detailed help.\n\n\
          Quick workflow:\n\
          - Session start: `itc-memory project list --json`, `itc-memory workflow state <project> --json`, \
-         `itc-memory context build <project> --task \"<task>\" --json`\n\
+         `itc-memory context build <project> --task \"<task>\" --json`, \
+         `itc-memory session start <project>` (keep the printed ID for `session finish <session-id>`)\n\
          - Targeted lookup: `search`, `search-files`, `search-code`, `symbols`, `dependencies`\n\
-         - Session end: `decision record`, `checkpoint record`, `session finish`\n\n{help}"
+         - Session end: `decision record`, `checkpoint record`, `session finish <session-id>`\n\n{help}"
     ))
 }
 
@@ -116,6 +117,6 @@ impl CliHelpServer {
 impl ServerHandler for CliHelpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("Use get_cli_help to discover the installed itc-memory CLI, then run its commands through the shell. Typical flow: workflow state and context build at start, targeted search during work, decision/checkpoint record and session finish at end.")
+            .with_instructions("Use get_cli_help to discover the installed itc-memory CLI, then run its commands through the shell. Typical flow: workflow state, context build, and session start <project> at start (keep the printed ID for session finish <session-id>), targeted search during work, decision/checkpoint record and session finish <session-id> at end.")
     }
 }
