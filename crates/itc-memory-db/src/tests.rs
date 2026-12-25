@@ -912,3 +912,19 @@ async fn verify_workflow_staleness_and_state(
     assert_eq!(state.changes_since_checkpoint.len(), 1);
     Ok(())
 }
+
+#[test]
+fn fallback_context_query_strips_french_and_english_stop_words() {
+    assert_eq!(
+        crate::fallback_context_query("Comment fonctionne la migration Postgres dans itc-memory ?"),
+        Some("fonctionne OR migration OR postgres OR itc OR memory".to_owned())
+    );
+    assert_eq!(
+        crate::fallback_context_query("What is the plan pour les checkpoints avec sqlx?"),
+        Some("plan OR checkpoints OR sqlx".to_owned())
+    );
+    assert_eq!(
+        crate::fallback_context_query("est-ce que c'est très bien pour nous"),
+        None
+    );
+}
