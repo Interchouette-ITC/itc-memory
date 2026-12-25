@@ -130,7 +130,7 @@ async fn verify_schema(config: &DatabaseConfig, schema: &str) -> Result<(), sqlx
         sqlx::query_scalar(query_sql!("tests/verify_migration_count_01.sql"))
             .fetch_one(&pool)
             .await?;
-    assert_eq!(migration_count, 2, "baseline plus one forward migration");
+    assert_eq!(migration_count, 3, "baseline plus two forward migrations");
     let table_count: i64 = sqlx::query_scalar(query_sql!("tests/verify_schema_01.sql"))
         .fetch_one(&pool)
         .await?;
@@ -911,6 +911,22 @@ async fn verify_workflow_staleness_and_state(
     assert_eq!(state.checkpoints.len(), 3);
     assert_eq!(state.changes_since_checkpoint.len(), 1);
     Ok(())
+}
+
+#[test]
+fn fallback_context_query_strips_french_and_english_stop_words() {
+    assert_eq!(
+        crate::fallback_context_query("Comment fonctionne la migration Postgres dans itc-memory ?"),
+        Some("fonctionne OR migration OR postgres OR itc OR memory".to_owned())
+    );
+    assert_eq!(
+        crate::fallback_context_query("What is the plan pour les checkpoints avec sqlx?"),
+        Some("plan OR checkpoints OR sqlx".to_owned())
+    );
+    assert_eq!(
+        crate::fallback_context_query("est-ce que c'est très bien pour nous"),
+        None
+    );
 }
 
 #[tokio::test]
