@@ -136,6 +136,8 @@ async fn stdio_and_streamable_http_expose_the_same_mcp_tool_contract() -> anyhow
             .and_then(|content| content.as_text())
             .context("get_cli_help did not return text")?;
         assert!(text.text.contains("CLI help: context build --help"));
+        assert!(text.text.contains("workflow state"));
+        assert!(text.text.contains("checkpoint record"));
     }
     Ok(())
 }
