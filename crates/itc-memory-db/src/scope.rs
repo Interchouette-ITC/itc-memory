@@ -6,8 +6,8 @@ use sqlx::PgPool;
 
 use crate::{
     ContextPack, DecisionResult, FileLineMatch, ProjectSummary, RepositoryChange,
-    RepositorySummary, SearchResult, SymbolResult, bound_context_sources, fallback_context_query,
-    fuse_context_candidates,
+    RepositorySummary, RetrievalRunInput, SearchResult, SymbolResult, bound_context_sources,
+    fallback_context_query, fuse_context_candidates, record_retrieval_run,
 };
 
 /// Lists projects with counts restricted to exact allowed checkout locations.
@@ -265,7 +265,24 @@ async fn build_context_pack(
     let (sources, mut metrics) = bound_context_sources(candidates, max_context_bytes);
     metrics.retrieval_latency_us =
         u64::try_from(retrieval_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let retrieval_id = record_retrieval_run(
+        pool,
+        &RetrievalRunInput {
+            command_kind: "context_build",
+            query: task,
+            project: Some(project),
+            result_count: sources.len(),
+            latency_us: metrics.retrieval_latency_us,
+            metadata: serde_json::json!({
+                "context_bytes": metrics.context_bytes,
+                "max_context_bytes": metrics.max_context_bytes,
+                "scoped": roots.is_some(),
+            }),
+        },
+    )
+    .await?;
     Ok(ContextPack {
+        retrieval_id: Some(retrieval_id.to_string()),
         project: project.to_owned(),
         task: task.to_owned(),
         sources,

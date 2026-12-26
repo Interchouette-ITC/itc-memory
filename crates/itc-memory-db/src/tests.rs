@@ -130,12 +130,12 @@ async fn verify_schema(config: &DatabaseConfig, schema: &str) -> Result<(), sqlx
         sqlx::query_scalar(query_sql!("tests/verify_migration_count_01.sql"))
             .fetch_one(&pool)
             .await?;
-    assert_eq!(migration_count, 3, "baseline plus two forward migrations");
+    assert_eq!(migration_count, 4, "baseline plus three forward migrations");
     let table_count: i64 = sqlx::query_scalar(query_sql!("tests/verify_schema_01.sql"))
         .fetch_one(&pool)
         .await?;
-    // Twenty-three domain tables plus SQLx's migration ledger live in this schema.
-    assert_eq!(table_count, 24);
+    // Twenty-five domain tables plus SQLx's migration ledger live in this schema.
+    assert_eq!(table_count, 26);
 
     let project_id = Uuid::new_v4();
     sqlx::query(query_sql!("tests/verify_schema_02.sql"))
@@ -1230,5 +1230,62 @@ async fn verify_context_decisions_and_checkpoints(
     let bounded = context_pack(&pool, "ctx-meta", "zephyr", 64).await?;
     assert!(bounded.metrics.context_bytes <= 64);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn context_pack_records_retrieval_run_and_returns_id() {
+    let config =
+        DatabaseConfig::from_environment().expect("database configuration for integration test");
+    let admin_pool = connect(&config).await.expect("connect to PostgreSQL");
+    let schema = format!("itc_memory_test_{}", Uuid::new_v4().simple());
+    admin_pool
+        .execute(format!(query_sql!("tests/create_test_schema.sql"), schema = schema).as_str())
+        .await
+        .expect("create isolated schema");
+
+    let result = verify_retrieval_run_recording(&config, &schema).await;
+    admin_pool
+        .execute(format!(query_sql!("tests/drop_test_schema.sql"), schema = schema).as_str())
+        .await
+        .expect("drop isolated schema");
+    result.expect("retrieval run recording succeeds");
+}
+
+async fn verify_retrieval_run_recording(
+    config: &DatabaseConfig,
+    schema: &str,
+) -> Result<(), sqlx::Error> {
+    let options = connect_options(config).options([("search_path", schema)]);
+    let pool: PgPool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    MIGRATOR.run(&pool).await.expect("apply migrations");
+
+    let project_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO projects (id, slug, display_name) VALUES ($1, $2, $3)")
+        .bind(project_id)
+        .bind("ret-test")
+        .bind("Retrieval Test")
+        .execute(&pool)
+        .await?;
+
+    let pack = context_pack(&pool, "ret-test", "architecture", 4_000).await?;
+    let retrieval_id = Uuid::parse_str(
+        pack.retrieval_id
+            .as_deref()
+            .expect("retrieval_id should be populated"),
+    )
+    .expect("valid UUID");
+    let row: (String, String, i32) = sqlx::query_as(
+        "SELECT command_kind, query, result_count FROM retrieval_runs WHERE id = $1",
+    )
+    .bind(retrieval_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(row.0, "context_build");
+    assert_eq!(row.1, "architecture");
+    assert_eq!(row.2, 0);
     Ok(())
 }

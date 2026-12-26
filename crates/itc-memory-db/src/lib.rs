@@ -431,9 +431,53 @@ pub(crate) fn fuse_context_candidates(
     results
 }
 
+/// Input parameters for recording a retrieval run.
+#[derive(Debug)]
+pub struct RetrievalRunInput<'a> {
+    /// Retrieval command kind (`search`, `search_files`, `search_code`, `context_build`).
+    pub command_kind: &'a str,
+    /// Query or task text passed to retrieval.
+    pub query: &'a str,
+    /// Optional project slug associated with the retrieval.
+    pub project: Option<&'a str>,
+    /// Number of returned results or sources.
+    pub result_count: usize,
+    /// Measured retrieval latency in microseconds.
+    pub latency_us: u64,
+    /// Optional structured metadata about the retrieval call.
+    pub metadata: serde_json::Value,
+}
+
+/// Records a retrieval run and returns its identifier.
+///
+/// # Errors
+/// Returns an error if the database rejects the retrieval record.
+pub async fn record_retrieval_run(
+    pool: &PgPool,
+    input: &RetrievalRunInput<'_>,
+) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::new_v4();
+    let result_count = i32::try_from(input.result_count).unwrap_or(i32::MAX);
+    let latency_us = i64::try_from(input.latency_us).unwrap_or(i64::MAX);
+    sqlx::query(query_sql!("lib/record_retrieval_run_01.sql"))
+        .bind(id)
+        .bind(input.project)
+        .bind(input.command_kind)
+        .bind(input.query)
+        .bind(result_count)
+        .bind(latency_us)
+        .bind(&input.metadata)
+        .execute(pool)
+        .await?;
+    Ok(id)
+}
+
 /// A bounded set of task-relevant sources with explicit provenance.
 #[derive(Debug, Serialize)]
 pub struct ContextPack {
+    /// Identifier of the persisted retrieval run for feedback linking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retrieval_id: Option<String>,
     /// Project slug used for retrieval.
     pub project: String,
     /// Task text used as the relevance query.
