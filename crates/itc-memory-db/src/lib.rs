@@ -472,6 +472,41 @@ pub async fn record_retrieval_run(
     Ok(id)
 }
 
+/// Input parameters for recording feedback on a retrieval run.
+#[derive(Debug)]
+pub struct RetrievalFeedbackInput<'a> {
+    /// Identifier of the retrieval run being rated.
+    pub retrieval_id: Uuid,
+    /// Vote value (`up` or `down`).
+    pub vote: &'a str,
+    /// Optional free-text note explaining the vote.
+    pub note: Option<&'a str>,
+    /// Feedback origin (`explicit` or `piggyback`).
+    pub source: &'a str,
+}
+
+/// Records explicit or piggybacked feedback for a retrieval run.
+///
+/// # Errors
+/// Returns an error if the retrieval ID does not exist, vote/source violates constraints,
+/// or the database rejects the record.
+pub async fn record_retrieval_feedback(
+    pool: &PgPool,
+    input: &RetrievalFeedbackInput<'_>,
+) -> Result<Uuid, sqlx::Error> {
+    let id = Uuid::new_v4();
+    let note = input.note.map(str::trim).filter(|value| !value.is_empty());
+    sqlx::query(query_sql!("lib/record_retrieval_feedback_01.sql"))
+        .bind(id)
+        .bind(input.retrieval_id)
+        .bind(input.vote)
+        .bind(note)
+        .bind(input.source)
+        .execute(pool)
+        .await?;
+    Ok(id)
+}
+
 /// A bounded set of task-relevant sources with explicit provenance.
 #[derive(Debug, Serialize)]
 pub struct ContextPack {
