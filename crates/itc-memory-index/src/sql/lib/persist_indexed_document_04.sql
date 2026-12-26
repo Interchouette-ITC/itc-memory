@@ -1,1 +1,1 @@
-INSERT INTO document_chunks (id,document_revision_id,ordinal,content) VALUES ($1,$2,0,$3) ON CONFLICT (document_revision_id,ordinal) DO UPDATE SET content=EXCLUDED.content
+INSERT INTO document_chunks (id,document_revision_id,ordinal,heading,content,start_line,end_line) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (document_revision_id,ordinal) DO UPDATE SET heading=EXCLUDED.heading,content=EXCLUDED.content,start_line=EXCLUDED.start_line,end_line=EXCLUDED.end_line
