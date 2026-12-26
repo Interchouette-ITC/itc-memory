@@ -484,6 +484,73 @@ async fn check_retrieval_ids(
             .as_str()
             .context("follow-up retrieval_id")?,
     )?;
+    check_session_wrap_up(command, project, ctx_retrieval_id).await?;
+    Ok(())
+}
+
+async fn check_session_wrap_up(
+    command: &(impl Fn() -> Command + Sync),
+    project: &str,
+    retrieval_id: &str,
+) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let payload = serde_json::json!({
+        "project": project,
+        "checkpoint": {
+            "title": "Wrap-up checkpoint",
+            "summary": "Finished parity checks",
+            "next_steps": "Review PR"
+        },
+        "decisions": [{
+            "title": "test decision",
+            "rationale": "matches existing decision to test duplicate warning"
+        }],
+        "feedbacks": [{
+            "retrieval_id": retrieval_id,
+            "vote": "up",
+            "note": "wrap-up vote"
+        }]
+    });
+    let mut child = command()
+        .args(["session", "wrap-up", "--input", "-", "--json"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(payload.to_string().as_bytes()).await?;
+        stdin.shutdown().await?;
+    }
+    let output = child.wait_with_output().await?;
+    assert!(
+        output.status.success(),
+        "session wrap-up failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&output.stdout)?;
+    Uuid::parse_str(parsed["checkpoint_id"].as_str().context("checkpoint_id")?)?;
+    assert_eq!(
+        parsed["decision_ids"]
+            .as_array()
+            .context("decision_ids")?
+            .len(),
+        1
+    );
+    assert_eq!(
+        parsed["feedback_ids"]
+            .as_array()
+            .context("feedback_ids")?
+            .len(),
+        1
+    );
+    assert!(
+        parsed["warnings"]
+            .as_array()
+            .context("warnings")?
+            .iter()
+            .any(|w| w["kind"] == "decision"),
+        "expected duplicate decision warning in {parsed}"
+    );
     Ok(())
 }
 

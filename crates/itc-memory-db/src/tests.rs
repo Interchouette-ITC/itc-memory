@@ -1,15 +1,17 @@
 use super::{
     CheckpointInput, ContextMetrics, MIGRATOR, ModelInferenceInput, RetrievalFeedbackInput,
-    SearchResult, add_task, add_task_reference, bound_context_sources, checkpoints, connect,
-    connect_options, context_pack, context_pack_under_roots, current_plan,
-    current_plan_under_roots, current_workflow_state, decisions, decisions_under_roots,
-    evaluate_retrieval, finish_session, focus_task, fuse_context_candidates, indexing_runs,
-    model_usage_summaries, projects_under_roots, record_checkpoint, record_checkpoint_under_roots,
-    record_decision, record_decision_under_roots, record_model_inference,
-    record_retrieval_feedback, repositories, repositories_under_roots, repository_changes,
-    repository_changes_under_roots, search, search_dependencies, search_dependencies_under_roots,
-    search_file_lines_under_roots, search_symbols, search_symbols_under_roots, search_under_roots,
-    start_session, sync_plan, task_list, update_task_status,
+    SearchResult, SessionWrapUpInput, WrapUpCheckpointInput, WrapUpDecisionInput,
+    WrapUpFeedbackInput, WrapUpTaskUpdateInput, add_task, add_task_reference,
+    bound_context_sources, checkpoints, connect, connect_options, context_pack,
+    context_pack_under_roots, current_plan, current_plan_under_roots, current_workflow_state,
+    decisions, decisions_under_roots, evaluate_retrieval, finish_session, focus_task,
+    fuse_context_candidates, indexing_runs, model_usage_summaries, projects_under_roots,
+    record_checkpoint, record_checkpoint_under_roots, record_decision, record_decision_under_roots,
+    record_model_inference, record_retrieval_feedback, repositories, repositories_under_roots,
+    repository_changes, repository_changes_under_roots, search, search_dependencies,
+    search_dependencies_under_roots, search_file_lines_under_roots, search_symbols,
+    search_symbols_under_roots, search_under_roots, session_wrap_up, start_session, sync_plan,
+    task_list, update_task_status,
 };
 use itc_memory_core::DatabaseConfig;
 use sqlx::{Executor, PgPool, postgres::PgPoolOptions};
@@ -1328,6 +1330,158 @@ async fn verify_retrieval_run_recording(
     assert_eq!(piggy.0, "down");
     assert_eq!(piggy.1, None);
     assert_eq!(piggy.2, "piggyback");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_wrap_up_is_atomic_and_warns_on_duplicates() {
+    let config =
+        DatabaseConfig::from_environment().expect("database configuration for integration test");
+    let admin_pool = connect(&config).await.expect("connect to PostgreSQL");
+    let schema = format!("itc_memory_test_{}", Uuid::new_v4().simple());
+    admin_pool
+        .execute(format!(query_sql!("tests/create_test_schema.sql"), schema = schema).as_str())
+        .await
+        .expect("create isolated schema");
+
+    let result = verify_session_wrap_up(&config, &schema).await;
+    admin_pool
+        .execute(format!(query_sql!("tests/drop_test_schema.sql"), schema = schema).as_str())
+        .await
+        .expect("drop isolated schema");
+    result.expect("session wrap-up test succeeds");
+}
+
+#[allow(clippy::too_many_lines)]
+async fn verify_session_wrap_up(config: &DatabaseConfig, schema: &str) -> Result<(), sqlx::Error> {
+    let options = connect_options(config).options([("search_path", schema)]);
+    let pool: PgPool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    MIGRATOR.run(&pool).await.expect("apply migrations");
+
+    let project_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO projects (id, slug, display_name) VALUES ($1, $2, $3)")
+        .bind(project_id)
+        .bind("wrap-test")
+        .bind("Wrap Test")
+        .execute(&pool)
+        .await?;
+
+    let task = add_task(&pool, "wrap-test", "Ship wrap-up", None, None)
+        .await
+        .expect("add task");
+    let task_id = Uuid::parse_str(&task.id).expect("task UUID");
+    let session_id = Uuid::parse_str(
+        &start_session(&pool, "wrap-test", "agent", Some(task_id))
+            .await
+            .expect("start session"),
+    )
+    .expect("session UUID");
+    let pack = context_pack(&pool, "wrap-test", "wrap-up", 4_000).await?;
+    let retrieval_id = Uuid::parse_str(pack.retrieval_id.as_deref().expect("retrieval_id"))
+        .expect("retrieval UUID");
+
+    let first = session_wrap_up(
+        &pool,
+        &SessionWrapUpInput {
+            project: "wrap-test".to_owned(),
+            session_id: Some(session_id.to_string()),
+            session_summary: Some("Wrapped up".to_owned()),
+            checkpoint: Some(WrapUpCheckpointInput {
+                title: "Initial wrap-up checkpoint".to_owned(),
+                summary: "Implemented wrap-up".to_owned(),
+                next_steps: "Run tests".to_owned(),
+                blockers: String::new(),
+                task_id: Some(task_id.to_string()),
+            }),
+            decisions: vec![WrapUpDecisionInput {
+                title: "Use single transaction for wrap-up".to_owned(),
+                rationale: "Prevents partial writes".to_owned(),
+                source_path: None,
+                supersedes: None,
+            }],
+            task_updates: vec![WrapUpTaskUpdateInput {
+                task_id: task_id.to_string(),
+                status: "done".to_owned(),
+            }],
+            feedbacks: vec![WrapUpFeedbackInput {
+                retrieval_id: retrieval_id.to_string(),
+                vote: "up".to_owned(),
+                note: Some("accurate".to_owned()),
+            }],
+        },
+    )
+    .await
+    .expect("first wrap-up succeeds");
+    assert!(first.checkpoint_id.is_some());
+    assert_eq!(first.decision_ids.len(), 1);
+    assert_eq!(first.updated_tasks.len(), 1);
+    assert_eq!(first.updated_tasks[0].status, "done");
+    assert_eq!(first.feedback_ids.len(), 1);
+    assert!(first.session_finished);
+    assert_eq!(first.warnings.len(), 0);
+
+    // Duplicate warning check without blocking creation.
+    let second = session_wrap_up(
+        &pool,
+        &SessionWrapUpInput {
+            project: "wrap-test".to_owned(),
+            session_id: None,
+            session_summary: None,
+            checkpoint: Some(WrapUpCheckpointInput {
+                title: "Initial wrap-up checkpoint".to_owned(),
+                summary: "Repeated checkpoint".to_owned(),
+                next_steps: String::new(),
+                blockers: String::new(),
+                task_id: None,
+            }),
+            decisions: vec![WrapUpDecisionInput {
+                title: "Use single transaction for wrap-up writes".to_owned(),
+                rationale: "Still true".to_owned(),
+                source_path: None,
+                supersedes: None,
+            }],
+            task_updates: Vec::new(),
+            feedbacks: Vec::new(),
+        },
+    )
+    .await
+    .expect("second wrap-up succeeds");
+    assert_eq!(second.warnings.len(), 2);
+
+    // Atomicity check: invalid task UUID must roll back the new decision.
+    let before_decisions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decisions")
+        .fetch_one(&pool)
+        .await?;
+    let failed = session_wrap_up(
+        &pool,
+        &SessionWrapUpInput {
+            project: "wrap-test".to_owned(),
+            session_id: None,
+            session_summary: None,
+            checkpoint: None,
+            decisions: vec![WrapUpDecisionInput {
+                title: "Should be rolled back".to_owned(),
+                rationale: "Bad task follows".to_owned(),
+                source_path: None,
+                supersedes: None,
+            }],
+            task_updates: vec![WrapUpTaskUpdateInput {
+                task_id: Uuid::new_v4().to_string(),
+                status: "done".to_owned(),
+            }],
+            feedbacks: Vec::new(),
+        },
+    )
+    .await;
+    assert!(failed.is_err());
+    let after_decisions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM decisions")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(before_decisions, after_decisions);
 
     Ok(())
 }

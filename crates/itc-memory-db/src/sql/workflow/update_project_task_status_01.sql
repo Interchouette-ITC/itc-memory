@@ -1,0 +1,1 @@
+UPDATE tasks SET status=$3,status_source='agent',updated_at=now(),completed_at=CASE WHEN $3='done' THEN now() WHEN status='done' THEN NULL ELSE completed_at END WHERE id=$1 AND project_id=$2 RETURNING phase_id
