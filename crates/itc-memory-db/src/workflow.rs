@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -28,6 +28,10 @@ pub enum WorkflowError {
     EmptyField(&'static str),
     #[error("invalid checkpoint repository snapshot: {0}")]
     InvalidCheckpointState(String),
+    #[error("invalid feedback vote: {0}")]
+    InvalidFeedbackVote(String),
+    #[error("invalid identifier for {0}: {1}")]
+    InvalidUuid(&'static str, String),
 }
 
 /// Summary returned after importing a plan document and its checkboxes.
@@ -1024,6 +1028,480 @@ fn diff_repository_changes(
     differences
 }
 
+/// Decision entry submitted in a session wrap-up call.
+#[derive(Debug, Deserialize)]
+pub struct WrapUpDecisionInput {
+    /// Short decision title.
+    pub title: String,
+    /// Rationale explaining why the decision was made.
+    pub rationale: String,
+    /// Optional repository-relative path of a current source document.
+    pub source_path: Option<String>,
+    /// Optional prior decision UUID superseded by this decision.
+    pub supersedes: Option<String>,
+}
+
+/// Task status update submitted in a session wrap-up call.
+#[derive(Debug, Deserialize)]
+pub struct WrapUpTaskUpdateInput {
+    /// Task UUID inside the target project.
+    pub task_id: String,
+    /// New status (`pending`, `in_progress`, `blocked`, `done`, or `cancelled`).
+    pub status: String,
+}
+
+/// Checkpoint payload submitted in a session wrap-up call.
+#[derive(Debug, Deserialize)]
+pub struct WrapUpCheckpointInput {
+    /// Short checkpoint title.
+    pub title: String,
+    /// Summary of progress made.
+    pub summary: String,
+    /// Suggested next steps.
+    #[serde(default)]
+    pub next_steps: String,
+    /// Current blockers, if any.
+    #[serde(default)]
+    pub blockers: String,
+    /// Optional related task UUID inside the target project.
+    pub task_id: Option<String>,
+}
+
+/// Retrieval feedback vote submitted in a session wrap-up call.
+#[derive(Debug, Deserialize)]
+pub struct WrapUpFeedbackInput {
+    /// Retrieval run UUID to vote on.
+    pub retrieval_id: String,
+    /// Vote value (`up` or `down`).
+    pub vote: String,
+    /// Optional short note explaining the vote.
+    pub note: Option<String>,
+}
+
+/// Structured input for a single-call atomic session wrap-up.
+#[derive(Debug, Deserialize)]
+pub struct SessionWrapUpInput {
+    /// Project slug.
+    pub project: String,
+    /// Optional active session UUID to link and close.
+    pub session_id: Option<String>,
+    /// Optional summary written when finishing the session.
+    pub session_summary: Option<String>,
+    /// Optional checkpoint to persist.
+    pub checkpoint: Option<WrapUpCheckpointInput>,
+    /// Optional validated decisions to persist.
+    #[serde(default)]
+    pub decisions: Vec<WrapUpDecisionInput>,
+    /// Optional task status updates to apply.
+    #[serde(default)]
+    pub task_updates: Vec<WrapUpTaskUpdateInput>,
+    /// Optional retrieval feedback votes to record.
+    #[serde(default)]
+    pub feedbacks: Vec<WrapUpFeedbackInput>,
+}
+
+/// Non-blocking warning when a wrap-up item closely matches a recent record.
+#[derive(Debug, Serialize, PartialEq)]
+pub struct DuplicateWarning {
+    /// Item kind (`decision` or `checkpoint`).
+    pub kind: String,
+    /// Existing record UUID.
+    pub existing_id: String,
+    /// Existing record title.
+    pub existing_title: String,
+    /// Newly submitted title.
+    pub candidate_title: String,
+    /// Normalized title similarity in `[0.0, 1.0]`.
+    pub similarity: f64,
+}
+
+/// Result returned after persisting a session wrap-up atomically.
+#[derive(Debug, Serialize)]
+pub struct SessionWrapUpResult {
+    /// Created checkpoint UUID, if requested.
+    pub checkpoint_id: Option<String>,
+    /// Created decision UUIDs in input order.
+    pub decision_ids: Vec<String>,
+    /// Updated task rows in input order.
+    pub updated_tasks: Vec<TaskResult>,
+    /// Created retrieval feedback UUIDs in input order.
+    pub feedback_ids: Vec<String>,
+    /// Whether `session_id` was marked finished.
+    pub session_finished: bool,
+    /// Possible duplicates detected against recent project decisions/checkpoints.
+    pub warnings: Vec<DuplicateWarning>,
+}
+
+const DUPLICATE_SIMILARITY_THRESHOLD: f64 = 0.6;
+
+fn title_tokens(text: &str) -> HashSet<String> {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|part| part.chars().count() >= 2)
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Computes normalized token Jaccard similarity between two titles.
+/// Falls back to case-insensitive exact equality when neither title has tokens of length >= 2.
+fn title_similarity(left: &str, right: &str) -> f64 {
+    let left_trimmed = left.trim();
+    let right_trimmed = right.trim();
+    if left_trimmed.is_empty() || right_trimmed.is_empty() {
+        return 0.0;
+    }
+    if left_trimmed.eq_ignore_ascii_case(right_trimmed)
+        || left_trimmed.to_lowercase() == right_trimmed.to_lowercase()
+    {
+        return 1.0;
+    }
+    let left_tokens = title_tokens(left_trimmed);
+    let right_tokens = title_tokens(right_trimmed);
+    if left_tokens.is_empty() || right_tokens.is_empty() {
+        return 0.0;
+    }
+    let intersection = left_tokens.intersection(&right_tokens).count();
+    let union = left_tokens.union(&right_tokens).count();
+    if union == 0 {
+        0.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        {
+            intersection as f64 / union as f64
+        }
+    }
+}
+
+fn find_duplicate_warning(
+    kind: &str,
+    candidate_title: &str,
+    existing: &[(String, String)],
+) -> Option<DuplicateWarning> {
+    let mut best: Option<DuplicateWarning> = None;
+    for (id, title) in existing {
+        let similarity = title_similarity(candidate_title, title);
+        if similarity >= DUPLICATE_SIMILARITY_THRESHOLD
+            && best
+                .as_ref()
+                .is_none_or(|current| similarity > current.similarity)
+        {
+            best = Some(DuplicateWarning {
+                kind: kind.to_owned(),
+                existing_id: id.clone(),
+                existing_title: title.clone(),
+                candidate_title: candidate_title.trim().to_owned(),
+                similarity,
+            });
+        }
+    }
+    best
+}
+
+fn parse_uuid(field: &'static str, raw: &str) -> Result<Uuid, WorkflowError> {
+    Uuid::parse_str(raw.trim()).map_err(|_| WorkflowError::InvalidUuid(field, raw.to_owned()))
+}
+
+fn validate_wrap_up_input(input: &SessionWrapUpInput) -> Result<(), WorkflowError> {
+    if input.project.trim().is_empty() {
+        return Err(WorkflowError::EmptyField("project"));
+    }
+    if let Some(cp) = &input.checkpoint {
+        if cp.title.trim().is_empty() {
+            return Err(WorkflowError::EmptyField("checkpoint title"));
+        }
+        if cp.summary.trim().is_empty() {
+            return Err(WorkflowError::EmptyField("checkpoint summary"));
+        }
+    }
+    for decision in &input.decisions {
+        if decision.title.trim().is_empty() {
+            return Err(WorkflowError::EmptyField("decision title"));
+        }
+        if decision.rationale.trim().is_empty() {
+            return Err(WorkflowError::EmptyField("decision rationale"));
+        }
+    }
+    if let Some(session_id) = input.session_id.as_deref() {
+        parse_uuid("session_id", session_id)?;
+    }
+    if let Some(task_id) = input
+        .checkpoint
+        .as_ref()
+        .and_then(|cp| cp.task_id.as_deref())
+    {
+        parse_uuid("checkpoint.task_id", task_id)?;
+    }
+    for decision in &input.decisions {
+        if let Some(sup) = decision.supersedes.as_deref() {
+            parse_uuid("decision.supersedes", sup)?;
+        }
+    }
+    for task in &input.task_updates {
+        parse_uuid("task_update.task_id", &task.task_id)?;
+        if !matches!(
+            task.status.as_str(),
+            "pending" | "in_progress" | "blocked" | "done" | "cancelled"
+        ) {
+            return Err(WorkflowError::InvalidTaskStatus(task.status.clone()));
+        }
+    }
+    for fb in &input.feedbacks {
+        parse_uuid("feedback.retrieval_id", &fb.retrieval_id)?;
+        if !matches!(fb.vote.as_str(), "up" | "down") {
+            return Err(WorkflowError::InvalidFeedbackVote(fb.vote.clone()));
+        }
+    }
+    Ok(())
+}
+
+async fn collect_wrap_up_warnings(
+    pool: &PgPool,
+    input: &SessionWrapUpInput,
+) -> Result<Vec<DuplicateWarning>, WorkflowError> {
+    let mut warnings = Vec::new();
+    if !input.decisions.is_empty() {
+        let recent_decisions = decisions(pool, &input.project, 20)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row.title))
+            .collect::<Vec<_>>();
+        for decision in &input.decisions {
+            if let Some(warning) =
+                find_duplicate_warning("decision", &decision.title, &recent_decisions)
+            {
+                warnings.push(warning);
+            }
+        }
+    }
+    if let Some(cp) = &input.checkpoint {
+        let recent_checkpoints: Vec<(String, String)> = sqlx::query_as(
+            "SELECT c.id::text, c.title FROM checkpoints c JOIN projects p ON p.id = c.project_id WHERE p.slug = $1 ORDER BY c.created_at DESC LIMIT 20",
+        )
+        .bind(&input.project)
+        .fetch_all(pool)
+        .await?;
+        if let Some(warning) = find_duplicate_warning("checkpoint", &cp.title, &recent_checkpoints)
+        {
+            warnings.push(warning);
+        }
+    }
+    Ok(warnings)
+}
+
+async fn insert_wrap_up_decision(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project_id: Uuid,
+    decision: &WrapUpDecisionInput,
+) -> Result<String, WorkflowError> {
+    let source = if let Some(path) = decision.source_path.as_deref() {
+        let value: Option<(Uuid, Uuid)> =
+            sqlx::query_as(query_sql!("workflow/record_decision_with_roots_02.sql"))
+                .bind(project_id)
+                .bind(path)
+                .bind(None::<Vec<String>>)
+                .fetch_optional(&mut **tx)
+                .await?;
+        Some(value.ok_or(WorkflowError::NotFound("current source document"))?)
+    } else {
+        None
+    };
+    let id = Uuid::new_v4();
+    sqlx::query(query_sql!("workflow/record_decision_with_roots_03.sql"))
+        .bind(id)
+        .bind(project_id)
+        .bind(source.map(|(document, _)| document))
+        .bind(source.map(|(_, revision)| revision))
+        .bind(decision.title.trim())
+        .bind(decision.rationale.trim())
+        .execute(&mut **tx)
+        .await?;
+    if let Some(supersedes) = decision.supersedes.as_deref() {
+        let supersedes = parse_uuid("decision.supersedes", supersedes)?;
+        let res = sqlx::query(query_sql!("workflow/record_decision_with_roots_04.sql"))
+            .bind(id)
+            .bind(supersedes)
+            .bind(project_id)
+            .execute(&mut **tx)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(WorkflowError::NotFound("current decision to supersede"));
+        }
+    }
+    Ok(id.to_string())
+}
+
+async fn apply_wrap_up_task_update(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project_id: Uuid,
+    update: &WrapUpTaskUpdateInput,
+) -> Result<TaskResult, WorkflowError> {
+    let task_id = parse_uuid("task_update.task_id", &update.task_id)?;
+    let phase_id: Option<Uuid> =
+        sqlx::query_scalar(query_sql!("workflow/update_project_task_status_01.sql"))
+            .bind(task_id)
+            .bind(project_id)
+            .bind(&update.status)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or(WorkflowError::NotFound("task in project"))?;
+    if let Some(phase_id) = phase_id {
+        sqlx::query(query_sql!("workflow/refresh_phase_status_01.sql"))
+            .bind(phase_id)
+            .execute(&mut **tx)
+            .await?;
+    }
+    let task: Option<TaskResult> = sqlx::query_as(query_sql!("workflow/load_task_01.sql"))
+        .bind(task_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    task.ok_or(WorkflowError::NotFound("task"))
+}
+
+async fn insert_wrap_up_checkpoint(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    project_id: Uuid,
+    session_id: Option<Uuid>,
+    cp: &WrapUpCheckpointInput,
+    repository_state: serde_json::Value,
+) -> Result<String, WorkflowError> {
+    let task_id = cp
+        .task_id
+        .as_deref()
+        .map(|raw| parse_uuid("checkpoint.task_id", raw))
+        .transpose()?;
+    if let Some(task_id) = task_id {
+        let task_exists: bool =
+            sqlx::query_scalar(query_sql!("workflow/record_checkpoint_with_roots_02.sql"))
+                .bind(task_id)
+                .bind(project_id)
+                .fetch_one(&mut **tx)
+                .await?;
+        if !task_exists {
+            return Err(WorkflowError::NotFound("task in project"));
+        }
+    }
+    if let Some(session_id) = session_id {
+        let session_exists: bool =
+            sqlx::query_scalar(query_sql!("workflow/record_checkpoint_with_roots_03.sql"))
+                .bind(session_id)
+                .bind(project_id)
+                .fetch_one(&mut **tx)
+                .await?;
+        if !session_exists {
+            return Err(WorkflowError::NotFound("session in project"));
+        }
+    }
+    let id = Uuid::new_v4();
+    sqlx::query(query_sql!("workflow/record_checkpoint_with_roots_04.sql"))
+        .bind(id)
+        .bind(project_id)
+        .bind(session_id)
+        .bind(task_id)
+        .bind(cp.title.trim())
+        .bind(cp.summary.trim())
+        .bind(cp.next_steps.trim())
+        .bind(cp.blockers.trim())
+        .bind(repository_state)
+        .execute(&mut **tx)
+        .await?;
+    Ok(id.to_string())
+}
+
+/// Persists decisions, task updates, checkpoint, retrieval feedback, and optional session finish
+/// inside one PostgreSQL transaction, returning duplicate warnings for recent similar titles.
+///
+/// # Errors
+/// Returns an error if validation fails, any referenced entity is missing, or persistence fails.
+/// No partial writes are committed when an error is returned.
+pub async fn session_wrap_up(
+    pool: &PgPool,
+    input: &SessionWrapUpInput,
+) -> Result<SessionWrapUpResult, WorkflowError> {
+    validate_wrap_up_input(input)?;
+    let project_id: Option<Uuid> =
+        sqlx::query_scalar(query_sql!("workflow/record_checkpoint_with_roots_01.sql"))
+            .bind(&input.project)
+            .fetch_optional(pool)
+            .await?;
+    let Some(project_id) = project_id else {
+        return Err(WorkflowError::NotFound("project"));
+    };
+    let warnings = collect_wrap_up_warnings(pool, input).await?;
+    let repository_state = if input.checkpoint.is_some() {
+        let project_repositories = repositories(pool, Some(&input.project), None).await?;
+        let project_changes = repository_changes(pool, Some(&input.project)).await?;
+        json!({
+            "repositories": project_repositories,
+            "changes": project_changes
+        })
+    } else {
+        json!({})
+    };
+
+    let mut tx = pool.begin().await?;
+    let mut decision_ids = Vec::with_capacity(input.decisions.len());
+    for decision in &input.decisions {
+        decision_ids.push(insert_wrap_up_decision(&mut tx, project_id, decision).await?);
+    }
+    let mut updated_tasks = Vec::with_capacity(input.task_updates.len());
+    for update in &input.task_updates {
+        updated_tasks.push(apply_wrap_up_task_update(&mut tx, project_id, update).await?);
+    }
+    let session_uuid = input
+        .session_id
+        .as_deref()
+        .map(|raw| parse_uuid("session_id", raw))
+        .transpose()?;
+    let checkpoint_id = if let Some(cp) = &input.checkpoint {
+        Some(
+            insert_wrap_up_checkpoint(&mut tx, project_id, session_uuid, cp, repository_state)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let mut feedback_ids = Vec::with_capacity(input.feedbacks.len());
+    for fb in &input.feedbacks {
+        let fb_id = Uuid::new_v4();
+        let retrieval_id = parse_uuid("feedback.retrieval_id", &fb.retrieval_id)?;
+        let note = fb.note.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        sqlx::query(query_sql!("lib/record_retrieval_feedback_01.sql"))
+            .bind(fb_id)
+            .bind(retrieval_id)
+            .bind(&fb.vote)
+            .bind(note)
+            .bind("explicit")
+            .execute(&mut *tx)
+            .await?;
+        feedback_ids.push(fb_id.to_string());
+    }
+    let session_finished = if let Some(session_id) = session_uuid {
+        let fallback_summary = input
+            .session_summary
+            .as_deref()
+            .or_else(|| input.checkpoint.as_ref().map(|cp| cp.summary.as_str()));
+        let res = sqlx::query(query_sql!("workflow/finish_session_01.sql"))
+            .bind(session_id)
+            .bind(fallback_summary)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(WorkflowError::NotFound("active session"));
+        }
+        true
+    } else {
+        false
+    };
+    tx.commit().await?;
+    Ok(SessionWrapUpResult {
+        checkpoint_id,
+        decision_ids,
+        updated_tasks,
+        feedback_ids,
+        session_finished,
+        warnings,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1098,5 +1576,27 @@ mod tests {
             is_unstaged,
             is_untracked,
         }
+    }
+
+    #[test]
+    fn title_similarity_flags_duplicates_and_handles_short_titles() {
+        use super::{DUPLICATE_SIMILARITY_THRESHOLD, find_duplicate_warning, title_similarity};
+        assert!((title_similarity("Keep MCP CLI-only", "keep mcp cli-only") - 1.0).abs() < 1e-6);
+        assert!(
+            title_similarity(
+                "Add retrieval feedback tables",
+                "Add retrieval feedback tables schema"
+            ) >= 0.6
+        );
+        assert!(title_similarity("Switch to Postgres 18", "Fix French stop words") < 0.3);
+        assert!((title_similarity("CI", "ci") - 1.0).abs() < 1e-6);
+        assert!((title_similarity("CI", "CD") - 0.0).abs() < 1e-6);
+        assert!((title_similarity("Mémoire RAG", "mémoire rag") - 1.0).abs() < 1e-6);
+
+        let existing = vec![("id-1".to_owned(), "Keep MCP CLI discovery only".to_owned())];
+        let warning = find_duplicate_warning("decision", "Keep MCP CLI discovery", &existing)
+            .expect("should flag near-duplicate");
+        assert_eq!(warning.existing_id, "id-1");
+        assert!(warning.similarity >= DUPLICATE_SIMILARITY_THRESHOLD);
     }
 }

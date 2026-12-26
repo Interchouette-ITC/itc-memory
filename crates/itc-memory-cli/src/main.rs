@@ -460,6 +460,15 @@ enum SessionCommand {
         #[arg(long)]
         summary: Option<String>,
     },
+    /// Atomically persist checkpoint, decisions, task updates, optional feedback, and finish a session.
+    WrapUp {
+        /// Path to a JSON wrap-up payload, or `-` to read JSON from stdin.
+        #[arg(long)]
+        input: String,
+        /// Return the persisted IDs and duplicate warnings as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -1465,6 +1474,29 @@ async fn main() -> anyhow::Result<()> {
             itc_memory_db::finish_session(&pool, session_id, summary.as_deref()).await?;
             println!("Finished session {session_id}.");
         }
+        Command::Session {
+            command: SessionCommand::WrapUp { input, json },
+        } => {
+            let raw = if input == "-" {
+                use std::io::Read;
+                let mut buffer = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut buffer)
+                    .context("read wrap-up JSON from stdin")?;
+                buffer
+            } else {
+                std::fs::read_to_string(&input)
+                    .with_context(|| format!("read wrap-up JSON from {input}"))?
+            };
+            let payload: itc_memory_db::SessionWrapUpInput =
+                serde_json::from_str(&raw).context("parse wrap-up JSON payload")?;
+            let result = itc_memory_db::session_wrap_up(&pool, &payload).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                print_wrap_up_result(&result);
+            }
+        }
         Command::Decisions {
             project,
             json,
@@ -2260,6 +2292,42 @@ fn print_projects(results: &[itc_memory_db::ProjectSummary], json: bool) -> anyh
     }
     Ok(())
 }
+fn print_wrap_up_result(result: &itc_memory_db::SessionWrapUpResult) {
+    if let Some(id) = &result.checkpoint_id {
+        println!("Checkpoint: {id}");
+    }
+    if !result.decision_ids.is_empty() {
+        println!("Decisions: {}", result.decision_ids.join(", "));
+    }
+    if !result.updated_tasks.is_empty() {
+        println!(
+            "Updated tasks: {}",
+            result
+                .updated_tasks
+                .iter()
+                .map(|task| format!("{}={}", task.id, task.status))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !result.feedback_ids.is_empty() {
+        println!("Feedback: {}", result.feedback_ids.join(", "));
+    }
+    if result.session_finished {
+        println!("Session finished.");
+    }
+    for warning in &result.warnings {
+        println!(
+            "Warning: possible duplicate {} \"{}\" ≈ \"{}\" ({}, similarity {:.2})",
+            warning.kind,
+            warning.candidate_title,
+            warning.existing_title,
+            warning.existing_id,
+            warning.similarity
+        );
+    }
+}
+
 fn print_results(results: &[itc_memory_db::SearchResult], json: bool) -> anyhow::Result<()> {
     if json {
         println!("{}", serde_json::to_string_pretty(results)?);
