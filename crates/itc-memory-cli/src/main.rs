@@ -1,5 +1,7 @@
 //! Command-line entry point for itc-memory.
 
+#![allow(clippy::large_unopt_stack_frames)]
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -22,6 +24,9 @@ use tokio_util::sync::CancellationToken;
     after_help = "Use `itc-memory <command> --help` for details. Find project slugs with `itc-memory project list --json`. Use --json for structured output where available."
 )]
 struct Cli {
+    /// Record piggybacked feedback (`<retrieval_id>:up|down[:note]`) before running the command.
+    #[arg(long = "feedback", global = true, value_name = "ID:VOTE[:NOTE]")]
+    feedbacks: Vec<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -185,6 +190,20 @@ enum Command {
         #[arg(long)]
         allow_hosted: bool,
         /// Return structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record explicit feedback on a prior retrieval run.
+    Feedback {
+        /// Retrieval run ID returned by search, search-files, search-code, or context build.
+        retrieval_id: uuid::Uuid,
+        /// Relevance vote for the retrieval run.
+        #[arg(long, value_enum)]
+        vote: FeedbackVoteArg,
+        /// Optional short note explaining the vote.
+        #[arg(long)]
+        note: Option<String>,
+        /// Return the feedback record as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -588,6 +607,53 @@ enum FreshnessArg {
     Superseded,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum FeedbackVoteArg {
+    Up,
+    Down,
+}
+
+impl FeedbackVoteArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+struct ParsedFeedback {
+    retrieval_id: uuid::Uuid,
+    vote: &'static str,
+    note: Option<String>,
+}
+
+fn parse_piggyback_feedback(spec: &str) -> anyhow::Result<ParsedFeedback> {
+    let mut parts = spec.splitn(3, ':');
+    let raw_id = parts
+        .next()
+        .context("feedback must use <retrieval_id>:up|down[:note]")?;
+    let retrieval_id = uuid::Uuid::parse_str(raw_id.trim())
+        .with_context(|| format!("invalid retrieval_id in --feedback: {raw_id}"))?;
+    let vote = match parts.next().map(str::trim) {
+        Some("up") => "up",
+        Some("down") => "down",
+        other => anyhow::bail!(
+            "invalid vote in --feedback ({other:?}); expected 'up' or 'down' in <retrieval_id>:up|down[:note]"
+        ),
+    };
+    let note = parts
+        .next()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(ParsedFeedback {
+        retrieval_id,
+        vote,
+        note,
+    })
+}
+
 impl FreshnessArg {
     const fn as_str(self) -> &'static str {
         match self {
@@ -611,6 +677,20 @@ async fn main() -> anyhow::Result<()> {
     let pool = itc_memory_db::connect(&config)
         .await
         .context("connect to PostgreSQL")?;
+    for spec in &cli.feedbacks {
+        let parsed = parse_piggyback_feedback(spec)?;
+        itc_memory_db::record_retrieval_feedback(
+            &pool,
+            &itc_memory_db::RetrievalFeedbackInput {
+                retrieval_id: parsed.retrieval_id,
+                vote: parsed.vote,
+                note: parsed.note.as_deref(),
+                source: "piggyback",
+            },
+        )
+        .await
+        .with_context(|| format!("record piggybacked feedback for {}", parsed.retrieval_id))?;
+    }
     match cli.command {
         Command::Database {
             command: DatabaseCommand::Migrate,
@@ -1429,6 +1509,38 @@ async fn main() -> anyhow::Result<()> {
                         result.repository_state
                     );
                 }
+            }
+        }
+        Command::Feedback {
+            retrieval_id,
+            vote,
+            note,
+            json,
+        } => {
+            let feedback_id = itc_memory_db::record_retrieval_feedback(
+                &pool,
+                &itc_memory_db::RetrievalFeedbackInput {
+                    retrieval_id,
+                    vote: vote.as_str(),
+                    note: note.as_deref(),
+                    source: "explicit",
+                },
+            )
+            .await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "feedback_id": feedback_id.to_string(),
+                        "retrieval_id": retrieval_id.to_string(),
+                        "vote": vote.as_str(),
+                    })
+                );
+            } else {
+                println!(
+                    "Recorded {} feedback {feedback_id} for retrieval {retrieval_id}.",
+                    vote.as_str()
+                );
             }
         }
         Command::Context {
@@ -2348,5 +2460,25 @@ mod tests {
         assert_eq!(file_roots, roots);
 
         fs::remove_dir_all(parent).expect("remove only the test directory");
+    }
+
+    #[test]
+    fn parses_piggyback_feedback_with_optional_note() {
+        use crate::parse_piggyback_feedback;
+        let id = uuid::Uuid::new_v4();
+        let simple = parse_piggyback_feedback(&format!("{id}:up")).expect("parse simple");
+        assert_eq!(simple.retrieval_id, id);
+        assert_eq!(simple.vote, "up");
+        assert_eq!(simple.note, None);
+
+        let noted = parse_piggyback_feedback(&format!("{id}:down:missed symbol: foo"))
+            .expect("parse with note");
+        assert_eq!(noted.retrieval_id, id);
+        assert_eq!(noted.vote, "down");
+        assert_eq!(noted.note.as_deref(), Some("missed symbol: foo"));
+
+        assert!(parse_piggyback_feedback("not-a-uuid:up").is_err());
+        assert!(parse_piggyback_feedback(&format!("{id}:maybe")).is_err());
+        assert!(parse_piggyback_feedback(&format!("{id}")).is_err());
     }
 }
