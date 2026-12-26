@@ -1,0 +1,240 @@
+{
+  "documents": [
+    {
+      "path": "docs/architecture.md",
+      "document_kind": "documentation",
+      "title": "Architecture & Storage",
+      "content": "# Architecture\nPostgreSQL stores projects, repositories, source_documents, document_revisions, document_chunks, tasks, decisions, and checkpoints. pgvector embeddings are deferred to Phase 8. All identifiers are application-generated UUIDs. La base PostgreSQL est la source canonique pour la mémoire projet et les décisions validées."
+    },
+    {
+      "path": "docs/mcp.md",
+      "document_kind": "documentation",
+      "title": "MCP Server & CLI Discovery",
+      "content": "# MCP server\nitc-memory-mcp exposes only get_cli_help over stdio and loopback Streamable HTTP with a bearer token. Agents call get_cli_help then invoke the CLI in the shell. Le serveur MCP expose uniquement l'outil de découverte get_cli_help; les opérations passent par la CLI."
+    },
+    {
+      "path": "docs/model-routing.md",
+      "document_kind": "documentation",
+      "title": "Model Routing & Privacy",
+      "content": "# Model routing\nLocal Ollama and trusted-LAN OpenAI-compatible backends are configured in models.json. Third-party hosted inference requires both operator allow_hosted and per-request consent. Usage metadata never stores prompts or responses. Le routage de modèles locaux protège la confidentialité des invites."
+    },
+    {
+      "path": "docs/agent-workflow.md",
+      "document_kind": "documentation",
+      "title": "Agent Session Workflow",
+      "content": "# Agent workflow\nAt session start run workflow state, context build, and session start. At session end record decisions, checkpoints, and finish the session with duplicate checks. En fin de session l'agent enregistre le checkpoint et les décisions sans doublon."
+    },
+    {
+      "path": "docs/database.md",
+      "document_kind": "documentation",
+      "title": "Migrations & Backups",
+      "content": "# Database migrations\nSQLx migrations in crates/itc-memory-db/migrations are append-only and forward-only. Always take a compressed backup with make db-backup before schema changes affecting durable data. Les migrations SQLx sont strictement incrémentales et une sauvegarde précède toute opération destructive."
+    },
+    {
+      "path": "crates/itc-memory-index/src/lib.rs",
+      "document_kind": "source",
+      "title": "Indexer & Symbol Extraction",
+      "content": "/// Refreshes changed repositories incrementally using SHA-256 content hashes and mtime.\npub async fn refresh_repository_index() {}\n/// Extracts nested Rust symbols with line numbers via syn.\npub fn extract_rust_symbols() {}\n// Indexation incrémentale des dépôts Git et extraction des symboles Rust."
+    }
+  ],
+  "decisions": [
+    {
+      "title": "Keep MCP strictly CLI discovery only",
+      "rationale": "Single get_cli_help tool reduces duplicate schemas and keeps credentials in the CLI. Garder MCP limité à la découverte CLI."
+    },
+    {
+      "title": "Defer pgvector until benchmark evidence",
+      "rationale": "Stick with PostgreSQL full-text search, RRF fusion, and trigram matching before adding vector storage."
+    }
+  ],
+  "checkpoints": [
+    {
+      "title": "French stop-words deployed",
+      "summary": "Added French stop-words to fallback_context_query for natural language queries. Ajout des mots vides français."
+    }
+  ],
+  "queries": [
+    {
+      "id": "en-01",
+      "lang": "en",
+      "scope": "project",
+      "query": "canonical PostgreSQL storage schema",
+      "expected_path": "docs/architecture.md"
+    },
+    {
+      "id": "en-02",
+      "lang": "en",
+      "scope": "project",
+      "query": "when are pgvector embeddings introduced",
+      "expected_path": "docs/architecture.md"
+    },
+    {
+      "id": "en-03",
+      "lang": "en",
+      "scope": "project",
+      "query": "what tool does itc-memory-mcp expose",
+      "expected_path": "docs/mcp.md"
+    },
+    {
+      "id": "en-04",
+      "lang": "en",
+      "scope": "project",
+      "query": "loopback Streamable HTTP bearer token",
+      "expected_path": "docs/mcp.md"
+    },
+    {
+      "id": "en-05",
+      "lang": "en",
+      "scope": "project",
+      "query": "third-party hosted inference consent gates",
+      "expected_path": "docs/model-routing.md"
+    },
+    {
+      "id": "en-06",
+      "lang": "en",
+      "scope": "project",
+      "query": "Ollama models.json privacy prompts",
+      "expected_path": "docs/model-routing.md"
+    },
+    {
+      "id": "en-07",
+      "lang": "en",
+      "scope": "project",
+      "query": "what should an agent run at session start",
+      "expected_path": "docs/agent-workflow.md"
+    },
+    {
+      "id": "en-08",
+      "lang": "en",
+      "scope": "project",
+      "query": "record checkpoint and finish session",
+      "expected_path": "docs/agent-workflow.md"
+    },
+    {
+      "id": "en-09",
+      "lang": "en",
+      "scope": "project",
+      "query": "append-only forward-only SQLx migrations",
+      "expected_path": "docs/database.md"
+    },
+    {
+      "id": "en-10",
+      "lang": "en",
+      "scope": "project",
+      "query": "compressed backup before schema changes",
+      "expected_path": "docs/database.md"
+    },
+    {
+      "id": "en-11",
+      "lang": "en",
+      "scope": "project",
+      "query": "incremental repository refresh SHA-256",
+      "expected_path": "crates/itc-memory-index/src/lib.rs"
+    },
+    {
+      "id": "en-12",
+      "lang": "en",
+      "scope": "project",
+      "query": "extract nested Rust symbols syn",
+      "expected_path": "crates/itc-memory-index/src/lib.rs"
+    },
+    {
+      "id": "fr-01",
+      "lang": "fr",
+      "scope": "project",
+      "query": "où sont stockées les décisions et la mémoire projet",
+      "expected_path": "docs/architecture.md"
+    },
+    {
+      "id": "fr-02",
+      "lang": "fr",
+      "scope": "project",
+      "query": "source canonique PostgreSQL UUID",
+      "expected_path": "docs/architecture.md"
+    },
+    {
+      "id": "fr-03",
+      "lang": "fr",
+      "scope": "project",
+      "query": "quel outil expose le serveur MCP",
+      "expected_path": "docs/mcp.md"
+    },
+    {
+      "id": "fr-04",
+      "lang": "fr",
+      "scope": "project",
+      "query": "découverte get_cli_help et appels CLI",
+      "expected_path": "docs/mcp.md"
+    },
+    {
+      "id": "fr-05",
+      "lang": "fr",
+      "scope": "project",
+      "query": "confidentialité des invites modèles locaux",
+      "expected_path": "docs/model-routing.md"
+    },
+    {
+      "id": "fr-06",
+      "lang": "fr",
+      "scope": "project",
+      "query": "routage Ollama trusted-LAN consentement",
+      "expected_path": "docs/model-routing.md"
+    },
+    {
+      "id": "fr-07",
+      "lang": "fr",
+      "scope": "project",
+      "query": "comment terminer une session sans doublon",
+      "expected_path": "docs/agent-workflow.md"
+    },
+    {
+      "id": "fr-08",
+      "lang": "fr",
+      "scope": "project",
+      "query": "enregistrer checkpoint et décisions en fin de session",
+      "expected_path": "docs/agent-workflow.md"
+    },
+    {
+      "id": "fr-09",
+      "lang": "fr",
+      "scope": "project",
+      "query": "migrations SQLx incrémentales sauvegarde",
+      "expected_path": "docs/database.md"
+    },
+    {
+      "id": "fr-10",
+      "lang": "fr",
+      "scope": "project",
+      "query": "opération destructive sauvegarde db-backup",
+      "expected_path": "docs/database.md"
+    },
+    {
+      "id": "fr-11",
+      "lang": "fr",
+      "scope": "project",
+      "query": "indexation incrémentale des dépôts Git",
+      "expected_path": "crates/itc-memory-index/src/lib.rs"
+    },
+    {
+      "id": "fr-12",
+      "lang": "fr",
+      "scope": "project",
+      "query": "extraction des symboles Rust",
+      "expected_path": "crates/itc-memory-index/src/lib.rs"
+    },
+    {
+      "id": "pers-01",
+      "lang": "fr",
+      "scope": "personal",
+      "query": "préférences personnelles de travail",
+      "expected_path": "personal/preferences.md"
+    },
+    {
+      "id": "pers-02",
+      "lang": "en",
+      "scope": "personal",
+      "query": "personal routine reminder notes",
+      "expected_path": "personal/notes.md"
+    }
+  ]
+}
