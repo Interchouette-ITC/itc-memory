@@ -1,5 +1,6 @@
 //! Deterministic local Git repository discovery and document indexing.
 
+pub mod chunking;
 mod project_move;
 pub mod rust_review;
 
@@ -925,12 +926,23 @@ async fn persist_indexed_document(
         .await?;
     if matches!(kind, "plan" | "documentation" | "handoff" | "source") {
         let text = String::from_utf8_lossy(content);
-        sqlx::query(query_sql!("lib/persist_indexed_document_04.sql"))
-            .bind(Uuid::new_v4())
+        let chunks = chunking::chunk_document(path, text.as_ref());
+        sqlx::query(query_sql!("lib/persist_indexed_document_05.sql"))
             .bind(revision)
-            .bind(text.as_ref())
             .execute(pool)
             .await?;
+        for chunk in chunks {
+            sqlx::query(query_sql!("lib/persist_indexed_document_04.sql"))
+                .bind(Uuid::new_v4())
+                .bind(revision)
+                .bind(chunk.ordinal)
+                .bind(chunk.heading)
+                .bind(chunk.content)
+                .bind(chunk.start_line)
+                .bind(chunk.end_line)
+                .execute(pool)
+                .await?;
+        }
     } else {
         sqlx::query(query_sql!("lib/persist_indexed_document_05.sql"))
             .bind(revision)

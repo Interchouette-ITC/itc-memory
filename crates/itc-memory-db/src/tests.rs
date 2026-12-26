@@ -1589,3 +1589,79 @@ async fn verify_session_wrap_up(config: &DatabaseConfig, schema: &str) -> Result
 
     Ok(())
 }
+
+#[tokio::test]
+async fn multi_chunk_plan_returns_full_content_for_current_and_sync() {
+    let config =
+        DatabaseConfig::from_environment().expect("database configuration for integration test");
+    let admin_pool = connect(&config).await.expect("connect to PostgreSQL");
+    let schema = format!("itc_memory_test_{}", Uuid::new_v4().simple());
+    admin_pool
+        .execute(format!(query_sql!("tests/create_test_schema.sql"), schema = schema).as_str())
+        .await
+        .expect("create isolated schema");
+
+    let result = verify_multi_chunk_plan(&config, &schema).await;
+    admin_pool
+        .execute(format!(query_sql!("tests/drop_test_schema.sql"), schema = schema).as_str())
+        .await
+        .expect("drop isolated schema");
+    result.expect("multi-chunk plan test succeeds");
+}
+
+async fn verify_multi_chunk_plan(config: &DatabaseConfig, schema: &str) -> Result<(), sqlx::Error> {
+    let options = connect_options(config).options([("search_path", schema)]);
+    let pool: PgPool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    MIGRATOR.run(&pool).await.expect("apply migrations");
+
+    let project_id = Uuid::new_v4();
+    let doc_id = Uuid::new_v4();
+    let rev_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO projects (id, slug, display_name) VALUES ($1, $2, $3)")
+        .bind(project_id)
+        .bind("chunk-plan")
+        .bind("Chunk Plan")
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO source_documents (id, project_id, path, document_kind, title, is_current, freshness_status) VALUES ($1, $2, 'plan.md', 'plan', 'Plan', true, 'current')",
+    )
+    .bind(doc_id)
+    .bind(project_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO document_revisions (id, source_document_id, content_hash, byte_size, is_current) VALUES ($1, $2, 'hash-1', 120, true)",
+    )
+    .bind(rev_id)
+    .bind(doc_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO document_chunks (id, document_revision_id, ordinal, heading, content, start_line, end_line) VALUES ($1, $2, 0, 'Phase 1', $3, 1, 2), ($4, $2, 1, 'Phase 2', $5, 3, 4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(rev_id)
+    .bind("## Phase 1
+- [x] First task")
+    .bind(Uuid::new_v4())
+    .bind("## Phase 2
+- [ ] Second task")
+    .execute(&pool)
+    .await?;
+
+    let current = current_plan(&pool, "chunk-plan").await?;
+    assert_eq!(current.len(), 1);
+    assert!(current[0].excerpt.contains("First task"));
+    assert!(current[0].excerpt.contains("Second task"));
+
+    let summary = sync_plan(&pool, "chunk-plan", "plan.md")
+        .await
+        .expect("sync plan across chunks");
+    assert_eq!(summary.phases, 2);
+    assert_eq!(summary.tasks, 2);
+    Ok(())
+}
