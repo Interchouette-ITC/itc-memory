@@ -446,10 +446,43 @@ async fn check_retrieval_ids(
         &["context", "build", project, "--task", "answer", "--json"],
     )
     .await?;
+    let ctx_retrieval_id = ctx_build["retrieval_id"]
+        .as_str()
+        .context("context build retrieval_id")?;
+    Uuid::parse_str(ctx_retrieval_id)?;
+    let fb = json_command(
+        command(),
+        &[
+            "feedback",
+            ctx_retrieval_id,
+            "--vote",
+            "up",
+            "--note",
+            "good match",
+            "--json",
+        ],
+    )
+    .await?;
+    Uuid::parse_str(fb["feedback_id"].as_str().context("feedback_id")?)?;
+    assert_eq!(fb["vote"], "up");
+    let piggy_arg = format!("{ctx_retrieval_id}:down:too noisy");
+    let follow_up = json_command(
+        command(),
+        &[
+            "search",
+            "answer",
+            "--project",
+            project,
+            "--feedback",
+            &piggy_arg,
+            "--json",
+        ],
+    )
+    .await?;
     Uuid::parse_str(
-        ctx_build["retrieval_id"]
+        follow_up["retrieval_id"]
             .as_str()
-            .context("context build retrieval_id")?,
+            .context("follow-up retrieval_id")?,
     )?;
     Ok(())
 }

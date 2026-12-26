@@ -1,11 +1,12 @@
 use super::{
-    CheckpointInput, ContextMetrics, MIGRATOR, ModelInferenceInput, SearchResult, add_task,
-    add_task_reference, bound_context_sources, checkpoints, connect, connect_options, context_pack,
-    context_pack_under_roots, current_plan, current_plan_under_roots, current_workflow_state,
-    decisions, decisions_under_roots, evaluate_retrieval, finish_session, focus_task,
-    fuse_context_candidates, indexing_runs, model_usage_summaries, projects_under_roots,
-    record_checkpoint, record_checkpoint_under_roots, record_decision, record_decision_under_roots,
-    record_model_inference, repositories, repositories_under_roots, repository_changes,
+    CheckpointInput, ContextMetrics, MIGRATOR, ModelInferenceInput, RetrievalFeedbackInput,
+    SearchResult, add_task, add_task_reference, bound_context_sources, checkpoints, connect,
+    connect_options, context_pack, context_pack_under_roots, current_plan,
+    current_plan_under_roots, current_workflow_state, decisions, decisions_under_roots,
+    evaluate_retrieval, finish_session, focus_task, fuse_context_candidates, indexing_runs,
+    model_usage_summaries, projects_under_roots, record_checkpoint, record_checkpoint_under_roots,
+    record_decision, record_decision_under_roots, record_model_inference,
+    record_retrieval_feedback, repositories, repositories_under_roots, repository_changes,
     repository_changes_under_roots, search, search_dependencies, search_dependencies_under_roots,
     search_file_lines_under_roots, search_symbols, search_symbols_under_roots, search_under_roots,
     start_session, sync_plan, task_list, update_task_status,
@@ -1287,5 +1288,46 @@ async fn verify_retrieval_run_recording(
     assert_eq!(row.0, "context_build");
     assert_eq!(row.1, "architecture");
     assert_eq!(row.2, 0);
+
+    let feedback_id = record_retrieval_feedback(
+        &pool,
+        &RetrievalFeedbackInput {
+            retrieval_id,
+            vote: "up",
+            note: Some("  helpful source  "),
+            source: "explicit",
+        },
+    )
+    .await?;
+    let fb: (Uuid, String, Option<String>, String) = sqlx::query_as(
+        "SELECT retrieval_id, vote, note, source FROM retrieval_feedback WHERE id = $1",
+    )
+    .bind(feedback_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(fb.0, retrieval_id);
+    assert_eq!(fb.1, "up");
+    assert_eq!(fb.2.as_deref(), Some("helpful source"));
+    assert_eq!(fb.3, "explicit");
+
+    let piggy_id = record_retrieval_feedback(
+        &pool,
+        &RetrievalFeedbackInput {
+            retrieval_id,
+            vote: "down",
+            note: Some("   "),
+            source: "piggyback",
+        },
+    )
+    .await?;
+    let piggy: (String, Option<String>, String) =
+        sqlx::query_as("SELECT vote, note, source FROM retrieval_feedback WHERE id = $1")
+            .bind(piggy_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(piggy.0, "down");
+    assert_eq!(piggy.1, None);
+    assert_eq!(piggy.2, "piggyback");
+
     Ok(())
 }
