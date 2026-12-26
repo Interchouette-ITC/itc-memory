@@ -17,11 +17,12 @@ pub use scope::{
     search_file_lines_under_roots, search_symbols_under_roots, search_under_roots,
 };
 pub use workflow::{
-    CheckpointInput, PlanSyncSummary, TaskReferenceResult, TaskResult, WorkflowError,
-    WorkflowPhase, WorkflowPlan, WorkflowState, add_task, add_task_reference,
-    current_workflow_state, finish_session, focus_task, record_checkpoint,
-    record_checkpoint_under_roots, record_decision, record_decision_under_roots, start_session,
-    sync_plan, task_list, update_task_status,
+    CheckpointInput, DuplicateWarning, PlanSyncSummary, SessionWrapUpInput, SessionWrapUpResult,
+    TaskReferenceResult, TaskResult, WorkflowError, WorkflowPhase, WorkflowPlan, WorkflowState,
+    WrapUpCheckpointInput, WrapUpDecisionInput, WrapUpFeedbackInput, WrapUpTaskUpdateInput,
+    add_task, add_task_reference, current_workflow_state, finish_session, focus_task,
+    record_checkpoint, record_checkpoint_under_roots, record_decision, record_decision_under_roots,
+    session_wrap_up, start_session, sync_plan, task_list, update_task_status,
 };
 
 use itc_memory_core::DatabaseConfig;
