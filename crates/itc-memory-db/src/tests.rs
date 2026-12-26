@@ -130,7 +130,7 @@ async fn verify_schema(config: &DatabaseConfig, schema: &str) -> Result<(), sqlx
         sqlx::query_scalar(query_sql!("tests/verify_migration_count_01.sql"))
             .fetch_one(&pool)
             .await?;
-    assert_eq!(migration_count, 4, "baseline plus three forward migrations");
+    assert_eq!(migration_count, 5, "baseline plus four forward migrations");
     let table_count: i64 = sqlx::query_scalar(query_sql!("tests/verify_schema_01.sql"))
         .fetch_one(&pool)
         .await?;
@@ -1287,5 +1287,109 @@ async fn verify_retrieval_run_recording(
     assert_eq!(row.0, "context_build");
     assert_eq!(row.1, "architecture");
     assert_eq!(row.2, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_trgm_matches_fuzzy_paths_titles_and_symbols() {
+    let config =
+        DatabaseConfig::from_environment().expect("database configuration for integration test");
+    let admin_pool = connect(&config).await.expect("connect to PostgreSQL");
+    let schema = format!("itc_memory_test_{}", Uuid::new_v4().simple());
+    admin_pool
+        .execute(format!(query_sql!("tests/create_test_schema.sql"), schema = schema).as_str())
+        .await
+        .expect("create isolated schema");
+
+    let result = verify_pg_trgm_fuzzy_search(&config, &schema).await;
+    admin_pool
+        .execute(format!(query_sql!("tests/drop_test_schema.sql"), schema = schema).as_str())
+        .await
+        .expect("drop isolated schema");
+    result.expect("pg_trgm fuzzy search test succeeds");
+}
+
+async fn verify_pg_trgm_fuzzy_search(
+    config: &DatabaseConfig,
+    schema: &str,
+) -> Result<(), sqlx::Error> {
+    let options = connect_options(config).options([("search_path", schema)]);
+    let pool: PgPool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    MIGRATOR.run(&pool).await.expect("apply migrations");
+
+    let project_id = Uuid::new_v4();
+    let repo_id = Uuid::new_v4();
+    let loc_id = Uuid::new_v4();
+    let doc_id = Uuid::new_v4();
+    let rev_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO projects (id, slug, display_name) VALUES ($1, $2, $3)")
+        .bind(project_id)
+        .bind("trgm-test")
+        .bind("Trigram Test")
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO repositories (id, project_id, display_name) VALUES ($1, $2, 'trgm-repo')",
+    )
+    .bind(repo_id)
+    .bind(project_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query("INSERT INTO repository_locations (id, repository_id, machine_name, root_path, git_dir_path) VALUES ($1, $2, 'box', '/opt2/trgm-repo', '/opt2/trgm-repo/.git')")
+        .bind(loc_id)
+        .bind(repo_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO source_documents (id, project_id, repository_location_id, path, document_kind, title, is_current, freshness_status) VALUES ($1, $2, $3, 'docs/retrieval_feedback.md', 'documentation', 'Retrieval Feedback Guide', true, 'current')",
+    )
+    .bind(doc_id)
+    .bind(project_id)
+    .bind(loc_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO document_revisions (id, source_document_id, content_hash, byte_size, is_current) VALUES ($1, $2, 'trgm-hash-1', 42, true)",
+    )
+    .bind(rev_id)
+    .bind(doc_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO document_chunks (id, document_revision_id, ordinal, content) VALUES ($1, $2, 0, 'unrelated body words')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(rev_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO code_symbols (id, source_document_id, name, symbol_kind, qualified_name, line_number) VALUES ($1, $2, 'build_context_pack', 'fn', 'scope::build_context_pack', 10)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(doc_id)
+    .execute(&pool)
+    .await?;
+
+    // Typo in path/title should match via pg_trgm similarity.
+    let doc_hits = search(
+        &pool,
+        "retreival-feedbak",
+        Some("trgm-test"),
+        Some("current"),
+        5,
+    )
+    .await?;
+    assert_eq!(doc_hits.len(), 1);
+    assert_eq!(doc_hits[0].path, "docs/retrieval_feedback.md");
+    assert!(doc_hits[0].reason.contains("fuzzy"));
+
+    // Typo / kebab-case in symbol name should match via pg_trgm similarity.
+    let sym_hits = search_symbols(&pool, "build-contxt-pak", Some("trgm-test"), 5).await?;
+    assert_eq!(sym_hits.len(), 1);
+    assert_eq!(sym_hits[0].name, "build_context_pack");
+
     Ok(())
 }
