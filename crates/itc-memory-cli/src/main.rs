@@ -860,6 +860,7 @@ async fn main() -> anyhow::Result<()> {
             json,
             limit,
         } => {
+            let started = std::time::Instant::now();
             let results = itc_memory_db::search(
                 &pool,
                 &query,
@@ -868,7 +869,34 @@ async fn main() -> anyhow::Result<()> {
                 limit,
             )
             .await?;
-            print_results(&results, json)?;
+            let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let retrieval_id = itc_memory_db::record_retrieval_run(
+                &pool,
+                &itc_memory_db::RetrievalRunInput {
+                    command_kind: "search",
+                    query: &query,
+                    project: project.as_deref(),
+                    result_count: results.len(),
+                    latency_us,
+                    metadata: serde_json::json!({
+                        "freshness": freshness.map(FreshnessArg::as_str),
+                        "limit": limit,
+                    }),
+                },
+            )
+            .await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&SearchOutput {
+                        retrieval_id: retrieval_id.to_string(),
+                        results: &results,
+                    })?
+                );
+            } else {
+                println!("Retrieval ID: {retrieval_id}");
+                print_results(&results, false)?;
+            }
         }
         Command::SearchFiles {
             query,
@@ -887,6 +915,7 @@ async fn main() -> anyhow::Result<()> {
                 "limit must be from 1 through 100"
             );
             let roots = configured_root_strings(config_dir.as_deref())?;
+            let started = std::time::Instant::now();
             let results = itc_memory_db::search_file_lines_under_roots(
                 &pool,
                 &query,
@@ -905,9 +934,32 @@ async fn main() -> anyhow::Result<()> {
                     <= 100_000,
                 "exact matches exceed the response size limit; narrow the query or limit"
             );
+            let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let retrieval_id = itc_memory_db::record_retrieval_run(
+                &pool,
+                &itc_memory_db::RetrievalRunInput {
+                    command_kind: "search_files",
+                    query: &query,
+                    project: project.as_deref(),
+                    result_count: results.len(),
+                    latency_us,
+                    metadata: serde_json::json!({
+                        "freshness": freshness.map(FreshnessArg::as_str),
+                        "limit": limit,
+                    }),
+                },
+            )
+            .await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&results)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&SearchOutput {
+                        retrieval_id: retrieval_id.to_string(),
+                        results: &results,
+                    })?
+                );
             } else {
+                println!("Retrieval ID: {retrieval_id}");
                 for result in results {
                     if let Some(line) = result.line_number {
                         let text = result.line.as_deref().context("matched line is missing")?;
@@ -930,6 +982,7 @@ async fn main() -> anyhow::Result<()> {
                 "limit must be from 1 through 100"
             );
             let roots = configured_root_strings(config_dir.as_deref())?;
+            let started = std::time::Instant::now();
             let (symbols, dependencies, indexed_matches) = tokio::try_join!(
                 itc_memory_db::search_symbols_under_roots(
                     &pool,
@@ -954,7 +1007,27 @@ async fn main() -> anyhow::Result<()> {
                     &roots
                 ),
             )?;
+            let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let total_results = symbols.len() + dependencies.len() + indexed_matches.len();
+            let retrieval_id = itc_memory_db::record_retrieval_run(
+                &pool,
+                &itc_memory_db::RetrievalRunInput {
+                    command_kind: "search_code",
+                    query: &query,
+                    project: project.as_deref(),
+                    result_count: total_results,
+                    latency_us,
+                    metadata: serde_json::json!({
+                        "limit": limit,
+                        "symbols": symbols.len(),
+                        "dependencies": dependencies.len(),
+                        "indexed_matches": indexed_matches.len(),
+                    }),
+                },
+            )
+            .await?;
             let results = CodeSearchResults {
+                retrieval_id: retrieval_id.to_string(),
                 symbols,
                 dependencies,
                 indexed_matches,
@@ -962,6 +1035,7 @@ async fn main() -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&results)?);
             } else {
+                println!("Retrieval ID: {retrieval_id}");
                 for symbol in &results.symbols {
                     println!(
                         "Symbol: {}  {}:{}",
@@ -1371,6 +1445,9 @@ async fn main() -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&pack)?);
             } else {
+                if let Some(retrieval_id) = pack.retrieval_id {
+                    println!("Retrieval ID: {retrieval_id}");
+                }
                 println!(
                     "Context: {} sources, {} / {} excerpt bytes, average fused relevance {:.3}, retrieval {} us\nTask: {}",
                     pack.metrics.source_count,
@@ -1652,7 +1729,14 @@ impl From<itc_memory_db::CheckpointResult> for ContextCheckpoint {
 }
 
 #[derive(Serialize)]
+struct SearchOutput<'a, T> {
+    retrieval_id: String,
+    results: &'a [T],
+}
+
+#[derive(Serialize)]
 struct CodeSearchResults {
+    retrieval_id: String,
     symbols: Vec<itc_memory_db::SymbolResult>,
     dependencies: Vec<itc_memory_db::DependencyResult>,
     indexed_matches: Vec<itc_memory_db::SearchResult>,

@@ -202,7 +202,13 @@ async fn run_review_test(config: &DatabaseConfig, schema: &str) -> anyhow::Resul
             "search failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let lines: Value = serde_json::from_slice(&output.stdout)?;
+        let payload: Value = serde_json::from_slice(&output.stdout)?;
+        Uuid::parse_str(
+            payload["retrieval_id"]
+                .as_str()
+                .context("search-files retrieval_id")?,
+        )?;
+        let lines = &payload["results"];
         assert_eq!(lines[0]["project"], *project);
         assert_eq!(lines[0]["root_path"], root_string);
         assert_eq!(lines[0]["path"], expected_path);
@@ -406,6 +412,45 @@ async fn check_project_and_search_parity(
     assert_eq!(context["decisions"][0]["title"], "test decision");
     assert_eq!(context["checkpoints"][0]["summary"], "checkpoint summary");
     assert!(context["checkpoints"][0].get("repository_state").is_none());
+    check_retrieval_ids(command, project).await?;
+    Ok(())
+}
+
+async fn check_retrieval_ids(
+    command: &(impl Fn() -> Command + Sync),
+    project: &str,
+) -> anyhow::Result<()> {
+    let code_search = json_command(
+        command(),
+        &["search-code", "answer", "--project", project, "--json"],
+    )
+    .await?;
+    Uuid::parse_str(
+        code_search["retrieval_id"]
+            .as_str()
+            .context("search-code retrieval_id")?,
+    )?;
+    let text_search = json_command(
+        command(),
+        &["search", "answer", "--project", project, "--json"],
+    )
+    .await?;
+    Uuid::parse_str(
+        text_search["retrieval_id"]
+            .as_str()
+            .context("search retrieval_id")?,
+    )?;
+    assert!(text_search["results"].is_array(), "missing search results");
+    let ctx_build = json_command(
+        command(),
+        &["context", "build", project, "--task", "answer", "--json"],
+    )
+    .await?;
+    Uuid::parse_str(
+        ctx_build["retrieval_id"]
+            .as_str()
+            .context("context build retrieval_id")?,
+    )?;
     Ok(())
 }
 
