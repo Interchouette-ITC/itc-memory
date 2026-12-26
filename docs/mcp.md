@@ -99,3 +99,47 @@ ITC_MEMORY_MCP_TOKEN=<secret> itc-memory-mcp --transport http
 The default endpoint is `http://127.0.0.1:8765/mcp`; override it with `ITC_MEMORY_MCP_BIND=127.0.0.1:PORT`. The server rejects browser `Origin` headers and untrusted loopback `Host` values to reduce DNS-rebinding risk. These Host checks are not a client allowlist: there is no separate per-client allowlist, and authorized HTTP clients share the configured bearer token.
 
 This is a local HTTP service, not a network listener. A cloud agent cannot access the workstation's stdio process or loopback endpoint. Remote access requires a separately secured tunnel or proxy deployment; do not expose this plain-HTTP listener directly to a network. The MCP HTTP bearer token is supplied through environment configuration, never a tool argument.
+
+
+## ADR: Keep MCP CLI-discovery-only
+
+- **Status:** Accepted (provisional pending P2 live usage data)
+- **Date:** 2026-12-26
+- **Related:** #12, #24, #25, #26
+
+### Context
+
+Commit `e00391d7` ("Design issue, shrink MCP") removed 19 MCP operation tools and kept `itc-memory-mcp` strictly limited to `get_cli_help`, keeping database access, shell execution, and credentials in the CLI.
+
+This ADR evaluates whether to keep that single-tool boundary or add one or two narrow MCP write tools (`feedback`, `session_wrap_up`) to increase write-back compliance.
+
+### Measured baseline (read-only live DB snapshot, 2026-12-26)
+
+| Table | Total rows | Last 30 days |
+| --- | ---: | ---: |
+| `projects` | 34 | — |
+| `indexing_runs` | 73 | — |
+| `tasks` | 66 | — |
+| `decisions` | 38 | 31 |
+| `checkpoints` | 33 | 31 |
+| `sessions` | 0 | 0 |
+| `model_inference_runs` | 4 | — |
+| `retrieval_runs` / `retrieval_feedback` | n/a | Not yet deployed (PRs #24–#26 pending) |
+
+### Decision
+
+Keep `itc-memory-mcp` strictly `get_cli_help`-only. Do not add `feedback` or `session_wrap_up` MCP tools at this stage.
+
+### Rationale
+
+1. Agents already write decisions (31 in 30 days) and checkpoints (31 in 30 days) via the CLI, confirming that shell access is not the primary bottleneck.
+2. The clearest gap is multi-step ceremony (`sessions` is 0), which P1 guidance (#18, #21) and P2 CLI additions (`retrieval_id`, standalone/piggybacked `--feedback`, and atomic `session wrap-up` in #24–#26) address directly without expanding MCP.
+3. Adding write tools to `itc-memory-mcp` would reintroduce duplicate schemas, require database connectivity inside the currently stateless discovery server, and widen the Streamable HTTP write surface.
+
+### Revisit criteria
+
+Re-evaluate after PRs #24–#26 are deployed and used in real sessions for 2–4 weeks. Consider adding narrow `feedback` / `session_wrap_up` MCP tools only if:
+
+- A meaningful share of target agent clients lack reliable shell access, **or**
+- Recorded `retrieval_feedback` stays below 20% of `retrieval_runs` despite piggybacked `--feedback`, **or**
+- `session wrap-up` adoption remains low relative to separate `checkpoint record` / `decision record` calls.
